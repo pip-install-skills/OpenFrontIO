@@ -1,8 +1,8 @@
+import { GameType } from "@openfront/engine-api/game/GameTypes";
+import { GameEnv } from "@openfront/shared/configuration/Env";
 import { LitElement, html } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
 import { ClientEnv } from "src/client/ClientEnv";
-import { GameEnv } from "../../../core/configuration/Config";
-import { GameType } from "../../../core/game/Game";
 import { Controller } from "../../Controller";
 import { MultiTabDetector } from "../../MultiTabDetector";
 import { translateText } from "../../Utils";
@@ -12,7 +12,8 @@ import { GameView } from "../../view";
 export class MultiTabModal extends LitElement implements Controller {
   public game: GameView;
 
-  private detector: MultiTabDetector;
+  private detector: MultiTabDetector | null = null;
+  private initGeneration = 0;
 
   @property({ type: Number }) duration: number = 5000;
   @state() private countdown: number = 5;
@@ -30,6 +31,7 @@ export class MultiTabModal extends LitElement implements Controller {
 
   tick() {
     if (
+      !this.isConnected ||
       this.game.inSpawnPhase() ||
       this.game.config().gameConfig().gameType === GameType.Singleplayer ||
       ClientEnv.env() === GameEnv.Dev ||
@@ -46,9 +48,27 @@ export class MultiTabModal extends LitElement implements Controller {
   }
 
   init() {
+    this.stop();
+    const gen = ++this.initGeneration;
     this.fakeIp = this.generateFakeIp();
     this.deviceFingerprint = this.generateDeviceFingerprint();
     this.reported = true;
+    return () => {
+      if (gen === this.initGeneration) this.dispose();
+    };
+  }
+
+  dispose() {
+    this.initGeneration++;
+    this.stop();
+  }
+
+  private stop() {
+    this.detector?.stopMonitoring();
+    this.detector = null;
+    window.clearInterval(this.intervalId);
+    this.intervalId = undefined;
+    this.isVisible = false;
   }
 
   // Generate fake IP in format xxx.xxx.xxx.xxx
@@ -75,6 +95,7 @@ export class MultiTabModal extends LitElement implements Controller {
     this.isVisible = true;
 
     // Start countdown timer
+    window.clearInterval(this.intervalId);
     this.intervalId = window.setInterval(() => {
       this.countdown--;
 
@@ -108,9 +129,7 @@ export class MultiTabModal extends LitElement implements Controller {
 
   disconnectedCallback() {
     super.disconnectedCallback();
-    if (this.intervalId) {
-      window.clearInterval(this.intervalId);
-    }
+    this.stop();
   }
 
   render() {
@@ -174,8 +193,9 @@ export class MultiTabModal extends LitElement implements Controller {
           >
             <div
               class="bg-red-600 dark:bg-red-500 h-2.5 rounded-full transition-all duration-1000 ease-linear w-(--width)"
-              style="--width: ${(this.countdown / (this.duration / 1000)) *
-              100}%"
+              style="--width: ${
+                (this.countdown / (this.duration / 1000)) * 100
+              }%"
             ></div>
           </div>
 

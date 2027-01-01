@@ -1,15 +1,27 @@
+import {
+  PlayerType,
+  Relation,
+  UnitType,
+} from "@openfront/engine-api/game/GameTypes";
+import { renderNumber } from "@openfront/engine-lib/Format";
+import { EventBus } from "@openfront/shared/EventBus";
 import { LitElement, html, nothing } from "lit";
 import { customElement, state } from "lit/decorators.js";
-import { EventBus } from "../../../core/EventBus";
-import { PlayerType, Relation, UnitType } from "../../../core/game/Game";
-import { UserSettings } from "../../../core/game/UserSettings";
 import { Controller } from "../../Controller";
+import { KeyboardLayoutController } from "../../KeyboardLayout";
 import { Platform } from "../../Platform";
 import { GoToPlayerEvent } from "../../TransformHandler";
 import { UIState } from "../../UIState";
-import { renderNumber, textDirection, translateText } from "../../Utils";
+import { UserSettings } from "../../UserSettings";
+import {
+  resolveKeybindLabel,
+  textDirection,
+  translateText,
+  TUTORIAL_VIDEO_WATCH_URL,
+} from "../../Utils";
 import { GameView } from "../../view";
 import { PlayerView } from "../../view/PlayerView";
+import { HUD_ICON_BUTTON } from "../HudModal";
 import {
   TutorialContext,
   TutorialHighlight,
@@ -75,13 +87,13 @@ const TOUCH_TEXT_STEPS = new Set([
 
 /** Defaults shown when the player hasn't rebound the action (see UnitDisplay). */
 const HOTKEY_FALLBACKS = {
-  buildCity: "1",
-  buildFactory: "2",
-  buildPort: "3",
-  buildDefensePost: "4",
-  buildWarship: "7",
-  buildMissileSilo: "5",
-  buildAtomBomb: "8",
+  buildCity: "Digit1",
+  buildFactory: "Digit2",
+  buildPort: "Digit3",
+  buildDefensePost: "Digit4",
+  buildWarship: "Digit7",
+  buildMissileSilo: "Digit5",
+  buildAtomBomb: "Digit8",
 } as const;
 
 @customElement("tutorial-panel")
@@ -98,7 +110,11 @@ export class TutorialPanel extends LitElement implements Controller {
   private progress = new TutorialProgress();
   private started = false;
   private costs = new Map<UnitType, bigint>();
-  private keybinds: Record<string, { key?: string }> | null = null;
+  private keybinds: Record<
+    string,
+    { key?: string; value?: string | string[] }
+  > | null = null;
+  private keyboardLayout = new KeyboardLayoutController(this);
   private mapMarksActive = false;
   /** Latched: an atom bomb of ours was seen in flight at least once. */
   private atomLaunchSeen = false;
@@ -131,7 +147,14 @@ export class TutorialPanel extends LitElement implements Controller {
     // subscribed to TutorialStateEvent.
     if (!this.started) {
       this.started = true;
-      this.setActive(!this.userSettings.tutorialDismissed());
+      // The steps walk a new game from its spawn; a resumed save is well
+      // past that, and would hold the spawn ring up until the next attack.
+      // The onboarding tutorial has its own guide (OnboardingOverlay).
+      this.setActive(
+        !this.userSettings.tutorialDismissed() &&
+          !this.game.resumedFromSave() &&
+          this.game.config().gameConfig().tutorial !== true,
+      );
     }
     if (!this.active) return;
 
@@ -151,9 +174,14 @@ export class TutorialPanel extends LitElement implements Controller {
     }
 
     if (this.game.ticks() % COST_POLL_TICKS === 0) {
-      player.buildables(undefined, COST_POLL_TYPES).then((buildables) => {
-        this.costs = new Map(buildables.map((b) => [b.type, b.cost]));
-      });
+      player
+        .buildables(undefined, COST_POLL_TYPES)
+        .then((buildables) => {
+          this.costs = new Map(buildables.map((b) => [b.type, b.cost]));
+        })
+        .catch((error) =>
+          console.warn("Failed to refresh tutorial costs", error),
+        );
     }
 
     const ctx = this.buildContext(player);
@@ -173,7 +201,11 @@ export class TutorialPanel extends LitElement implements Controller {
       step && !this.progress.stepDone() ? (step.highlight ?? null) : null;
     this.setHighlight(target);
     this.syncMapMarkers(target);
-    this.game.setOwnSpawnRing(target === "territory");
+    // A scenario nation's spawn tile is just the first tile of its land, so
+    // a ring there would mark a random spot.
+    this.game.setOwnSpawnRing(
+      target === "territory" && !this.game.startedFromScenario(),
+    );
   }
 
   /**
@@ -315,12 +347,17 @@ export class TutorialPanel extends LitElement implements Controller {
     for (const id of ids) {
       const nation = this.game.playerBySmallID(id);
       if (!nation.isPlayer()) continue;
-      (nation as PlayerView).profile().then((profile) => {
-        this.nationRelations.set(
-          id,
-          profile.relations[me.smallID()] ?? Relation.Neutral,
+      (nation as PlayerView)
+        .profile()
+        .then((profile) => {
+          this.nationRelations.set(
+            id,
+            profile.relations[me.smallID()] ?? Relation.Neutral,
+          );
+        })
+        .catch((error) =>
+          console.warn("Failed to fetch nation relations", error),
         );
-      });
     }
   }
 
@@ -382,7 +419,9 @@ export class TutorialPanel extends LitElement implements Controller {
   private hotkeyFor(step: TutorialStep): string {
     if (!step.hotkey) return "";
     this.keybinds ??= this.userSettings.parsedUserKeybinds();
-    return this.keybinds[step.hotkey]?.key ?? HOTKEY_FALLBACKS[step.hotkey];
+    const entry = this.keybinds[step.hotkey];
+    const defaultCode = HOTKEY_FALLBACKS[step.hotkey] || "";
+    return resolveKeybindLabel(entry, defaultCode, this.keyboardLayout.map);
   }
 
   private setHighlight(target: TutorialHighlight | null) {
@@ -404,6 +443,11 @@ export class TutorialPanel extends LitElement implements Controller {
     }
   }
 
+  /** Whether the panel is up (InGamePromo keeps its corner ad away meanwhile). */
+  public isActive(): boolean {
+    return this.active;
+  }
+
   private dismissForever() {
     this.userSettings.setTutorialDismissed(true);
     this.setActive(false);
@@ -411,42 +455,114 @@ export class TutorialPanel extends LitElement implements Controller {
 
   render() {
     if (!this.active) return nothing;
+    // One DOM, two layouts, CSS only: a wrapping row where progress and step
+    // take full rows. Below sm the actions and the close share a wrapper put
+    // right after the title (-order-1) that wraps as one piece, end-aligned;
+    // the counter is hidden there (the progress line's aria-valuetext keeps
+    // it). From sm the wrapper is `contents`: the close rejoins the header
+    // after the counter (sm:order-first) and the actions become the footer row
+    // (sm:order-last). The step stays before the actions in the DOM, so they
+    // are read after the text they act on. From sm the header is a slim
+    // 24px line; on phones it keeps 32px touch targets, as the actions share
+    // it anyway.
     return html`
       <div
         dir=${textDirection()}
-        class="pointer-events-auto w-full sm:rounded-lg bg-gray-800/92 backdrop-blur-sm shadow-lg text-white text-base p-2 sm:mb-1"
+        class="hud-panel pointer-events-auto flex w-full flex-wrap items-center gap-2 p-2 text-sm text-white sm:mb-1 sm:max-lg:landscape:mb-0 sm:rounded-xl sm:max-lg:landscape:rounded-none sm:max-lg:landscape:rounded-tr-xl sm:max-lg:landscape:pl-[calc(0.5rem+env(safe-area-inset-left))] sm:max-lg:landscape:pb-[calc(0.5rem+env(safe-area-inset-bottom))]"
         @contextmenu=${(e: MouseEvent) => e.preventDefault()}
       >
-        <div class="flex items-center justify-between gap-2 mb-1">
-          <span
-            class="font-bold text-cyber-yellow uppercase tracking-wide text-sm"
-            >${translateText("tutorial.title")}</span
+        <span
+          class="hud-caps order-first flex min-h-8 sm:min-h-6 items-center ps-2 text-[13px] font-bold uppercase tracking-[0.12em] text-cyber-yellow"
+          >${translateText("tutorial.title")}</span
+        >
+        <a
+          class="${HUD_ICON_BUTTON} order-first sm:size-6"
+          href=${TUTORIAL_VIDEO_WATCH_URL}
+          target="_blank"
+          rel="noopener noreferrer"
+          title=${translateText("tutorial.watch_video")}
+          aria-label=${translateText("tutorial.watch_video")}
+        >
+          <svg
+            viewBox="0 0 24 24"
+            fill="currentColor"
+            class="size-5 -translate-y-px text-red-500"
+            aria-hidden="true"
           >
-          <span class="flex items-center gap-2 text-sm text-gray-300">
-            ${this.confirmingClose ? nothing : this.renderHeaderActions()}
-            ${this.ctx && !this.progress.finished()
-              ? translateText("tutorial.step_counter", {
-                  current: this.progress.position(this.ctx),
-                  total: this.progress.total(this.ctx),
-                })
-              : nothing}
-            <button
-              class="text-gray-400 hover:text-white text-base leading-none px-1"
-              title=${translateText("tutorial.close")}
-              aria-label=${translateText("tutorial.close")}
-              @click=${() => (this.confirmingClose = !this.confirmingClose)}
-            >
-              ✕
-            </button>
-          </span>
-        </div>
+            <path
+              d="M23.498 6.186a3.016 3.016 0 0 0-2.122-2.136C19.505 3.545 12 3.545 12 3.545s-7.505 0-9.377.505A3.017 3.017 0 0 0 .502 6.186C0 8.07 0 12 0 12s0 3.93.502 5.814a3.016 3.016 0 0 0 2.122 2.136c1.871.505 9.376.505 9.376.505s7.505 0 9.377-.505a3.015 3.015 0 0 0 2.122-2.136C24 15.93 24 12 24 12s0-3.93-.502-5.814zM9.545 15.568V8.432L15.818 12l-6.273 3.568z"
+            />
+          </svg>
+        </a>
+        <span
+          class="hidden text-xs tabular-nums text-white/70 sm:order-first sm:ms-auto sm:block"
+        >
+          ${
+            this.ctx && !this.progress.finished()
+              ? this.counterText(this.ctx)
+              : nothing
+          }
+        </span>
+        ${this.ctx ? this.renderProgress(this.ctx) : nothing}
         ${this.confirmingClose ? this.renderCloseChoice() : this.renderStep()}
+        <div class="-order-1 ms-auto flex items-center gap-2 sm:contents">
+          ${this.confirmingClose ? nothing : this.renderActions()}
+          <button
+            class="${HUD_ICON_BUTTON} sm:order-first sm:size-6"
+            title=${translateText("tutorial.close")}
+            aria-label=${translateText("tutorial.close")}
+            aria-expanded=${this.confirmingClose}
+            @click=${() => (this.confirmingClose = !this.confirmingClose)}
+          >
+            <of-icon name="close" size="16"></of-icon>
+          </button>
+        </div>
       </div>
     `;
   }
 
-  /** Got it / Go to / Skip live in the header row to keep the panel short. */
-  private renderHeaderActions() {
+  /** "Step 2 of 22"; once finished, the last step rather than one past it. */
+  private counterText(ctx: TutorialContext): string {
+    const total = this.progress.total(ctx);
+    return translateText("tutorial.step_counter", {
+      current: Math.min(this.progress.position(ctx), total),
+      total,
+    });
+  }
+
+  private renderProgress(ctx: TutorialContext) {
+    const total = this.progress.total(ctx);
+    // Once finished, position() is one past the last step, so the line fills.
+    const completed =
+      this.progress.position(ctx) - 1 + (this.progress.stepDone() ? 1 : 0);
+    return html`
+      <div
+        role="progressbar"
+        aria-valuemin="0"
+        aria-valuemax=${total}
+        aria-valuenow=${completed}
+        aria-valuetext=${this.counterText(ctx)}
+        aria-label=${translateText("tutorial.title")}
+        class="h-0.5 basis-full overflow-hidden rounded-full bg-white/10"
+      >
+        <div
+          class="h-full bg-cyber-yellow transition-[width] duration-250 motion-reduce:transition-none"
+          style="width: ${(completed / total) * 100}%"
+        ></div>
+      </div>
+    `;
+  }
+
+  /**
+   * Skip / Got it / Go to, while the step is live. One set of buttons in two
+   * places (see render()): below sm they sit in the header line just before
+   * the close, so the phone card stays a row shorter and doesn't push the
+   * events column above it under the leaderboard; when that line is too
+   * narrow they move to a line of their own together with the close. From sm
+   * up they are a footer row under the step, Skip on the start side, that
+   * wraps in the narrow left column of landscape phones.
+   */
+  private renderActions() {
     const step = this.progress.current();
     if (
       step === null ||
@@ -456,42 +572,50 @@ export class TutorialPanel extends LitElement implements Controller {
       return nothing;
     const goTo = this.goToTarget();
     return html`
-      ${step.manual
-        ? html`<button
-            class="rounded bg-malibu-blue hover:bg-aquarius px-2 py-0.5 font-semibold text-white"
-            @click=${() => this.progress.acknowledge()}
-          >
-            ${translateText("tutorial.got_it")}
-          </button>`
-        : nothing}
-      ${goTo
-        ? html`<button
-            class="rounded bg-malibu-blue hover:bg-aquarius px-2 py-0.5 font-semibold text-white"
-            @click=${() => this.eventBus.emit(new GoToPlayerEvent(goTo))}
-          >
-            ${translateText("tutorial.go_to")}
-          </button>`
-        : nothing}
-      <button
-        class="text-gray-400 hover:text-white underline"
-        @click=${() => this.progress.skip()}
+      <div
+        class="flex flex-wrap items-center gap-2 sm:order-last sm:basis-full"
       >
-        ${translateText("tutorial.skip")}
-      </button>
+        <button
+          class="h-8 rounded-lg sm:me-auto px-2 text-xs font-bold uppercase tracking-widest text-white/70 hover:bg-white/10 hover:text-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-aquarius"
+          @click=${() => this.progress.skip()}
+        >
+          ${translateText("tutorial.skip")}
+        </button>
+        ${
+          step.manual
+            ? html`<button
+                class="h-8 rounded-lg bg-malibu-blue px-3 text-xs font-bold uppercase tracking-widest text-white hover:bg-aquarius focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-aquarius"
+                @click=${() => this.progress.acknowledge()}
+              >
+                ${translateText("tutorial.got_it")}
+              </button>`
+            : nothing
+        }
+        ${
+          goTo
+            ? html`<button
+                class="h-8 rounded-lg bg-malibu-blue px-3 text-xs font-bold uppercase tracking-widest text-white hover:bg-aquarius focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-aquarius"
+                @click=${() => this.eventBus.emit(new GoToPlayerEvent(goTo))}
+              >
+                ${translateText("tutorial.go_to")}
+              </button>`
+            : nothing
+        }
+      </div>
     `;
   }
 
   private renderCloseChoice() {
     return html`
-      <div class="flex flex-col gap-1.5">
+      <div class="flex basis-full flex-col gap-2">
         <button
-          class="rounded-md border border-gray-500 hover:bg-gray-700 px-2 py-1"
+          class="h-9 rounded-lg bg-white/6 px-3 text-sm font-semibold ring-1 ring-inset ring-white/15 hover:bg-white/10 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-aquarius"
           @click=${() => this.setActive(false)}
         >
           ${translateText("tutorial.hide_for_game")}
         </button>
         <button
-          class="rounded-md border border-gray-500 hover:bg-gray-700 px-2 py-1"
+          class="h-9 rounded-lg bg-white/6 px-3 text-sm font-semibold ring-1 ring-inset ring-white/15 hover:bg-white/10 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-aquarius"
           @click=${() => this.dismissForever()}
         >
           ${translateText("tutorial.never_show")}
@@ -502,29 +626,38 @@ export class TutorialPanel extends LitElement implements Controller {
 
   private renderStep() {
     if (this.completeTicks !== null) {
-      return html`<p>${translateText("tutorial.complete")}</p>`;
+      return html`<p class="basis-full px-2 text-base">
+        ${translateText("tutorial.complete")}
+      </p>`;
     }
     const step = this.progress.current();
     if (step === null) return nothing;
     const done = this.progress.stepDone();
     return html`
-      <p class="flex gap-1.5 ${done ? "text-green-400" : ""}">
-        ${step.bullets && !done
-          ? nothing
-          : html`<span class="shrink-0">${done ? "✓" : "•"}</span>`}
-        ${step.bullets
-          ? html`<ul class="list-disc ms-4 flex flex-col gap-1">
-              ${step.bullets.map(
-                // dir=auto keeps step text on its content's side while the
-                // panel chrome mirrors — untranslated steps (English fallback)
-                // then keep their punctuation on the correct end.
-                (b) =>
-                  html`<li dir="auto">
-                    ${translateText(`tutorial.step.${b}`)}
-                  </li>`,
-              )}
-            </ul>`
-          : html`<span dir="auto">${this.stepText(step, done)}</span>`}
+      <p
+        class="flex basis-full gap-1.5 px-2 text-base ${done ? "text-emerald-400" : ""}"
+        ?data-step-done=${done}
+      >
+        ${
+          done
+            ? html`<of-icon name="check" size="16" class="mt-1"></of-icon>`
+            : nothing
+        }
+        ${
+          step.bullets
+            ? html`<ul class="list-disc ms-4 flex flex-col gap-1">
+                ${step.bullets.map(
+                  // dir=auto keeps step text on its content's side while the
+                  // panel chrome mirrors — untranslated steps (English fallback)
+                  // then keep their punctuation on the correct end.
+                  (b) =>
+                    html`<li dir="auto">
+                      ${translateText(`tutorial.step.${b}`)}
+                    </li>`,
+                )}
+              </ul>`
+            : html`<span dir="auto">${this.stepText(step, done)}</span>`
+        }
       </p>
     `;
   }

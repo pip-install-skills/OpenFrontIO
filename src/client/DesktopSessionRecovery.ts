@@ -1,5 +1,6 @@
 import { getDesktopSessionState } from "./Auth";
-import { isDesktopShell, type SessionFailureKind } from "./DesktopShell";
+import { isSteamShell, type SessionFailureKind } from "./DesktopShell";
+import { all, on } from "./Lifecycle";
 import {
   backendReachable,
   retryServerList,
@@ -65,12 +66,12 @@ function worthAutoRetrying(): boolean {
  *
  * The manual `desktop-session-retry` listener is registered on EVERY boot,
  * desktop or web. The status bar dispatches that event and nothing else
- * listens for it, so gating it behind `isDesktopShell()` would leave the
+ * listens for it, so gating it behind `isSteamShell()` would leave the
  * event with no handler at all on a web boot.
  *
  * Only the automatic triggers — `online` and `backend-reachability` — are
- * desktop-only, because only the desktop shell has a Steam session to
- * recover.
+ * Steam-only, because only the Steam shell has a Steam session to recover.
+ * The Android shell signs in the way the web does.
  *
  * @param signIn Re-runs Steam sign-in and refreshes the profile.
  * @returns A cleanup function that removes every listener registered here.
@@ -96,13 +97,9 @@ export function subscribeDesktopSessionRecovery(
   };
   // The player asked, so this retries regardless of reason.
   const onRetry = () => void retry(true);
-  document.addEventListener("desktop-session-retry", onRetry);
+  const stopRetry = on(document, "desktop-session-retry", onRetry);
 
-  if (!isDesktopShell()) {
-    return () => {
-      document.removeEventListener("desktop-session-retry", onRetry);
-    };
-  }
+  if (!isSteamShell()) return stopRetry;
 
   const onOnline = () => {
     if (worthAutoRetrying()) void retry(true);
@@ -116,11 +113,9 @@ export function subscribeDesktopSessionRecovery(
     reachable = next.reachable;
     if (recovered && worthAutoRetrying()) void retry(false);
   };
-  document.addEventListener("backend-reachability", onReachability);
-  window.addEventListener("online", onOnline);
-  return () => {
-    document.removeEventListener("desktop-session-retry", onRetry);
-    document.removeEventListener("backend-reachability", onReachability);
-    window.removeEventListener("online", onOnline);
-  };
+  return all(
+    stopRetry,
+    on(document, "backend-reachability", onReachability),
+    on(window, "online", onOnline),
+  );
 }

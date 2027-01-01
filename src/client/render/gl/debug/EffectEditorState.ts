@@ -5,7 +5,9 @@
  */
 
 import {
+  EFFECT_TYPES,
   type EffectAttributesFor,
+  EffectSchema,
   type EffectType,
   NUKE_EXPLOSION_TYPES,
   NukeExplosionAttributesSchema,
@@ -13,44 +15,63 @@ import {
   StructuresEffectAttributesSchema,
   TRAIL_EFFECT_TYPES,
   TrailEffectAttributesSchema,
-} from "../../../../core/CosmeticSchemas";
-import { MAX_NUKE_EXPLOSION_COLORS } from "../../types";
-
-/** Max colors a palette slot can carry — the effect palette holds 8 rows per block. */
-export const EFFECT_EDITOR_MAX_COLORS = 8;
+} from "@openfront/shared/CosmeticSchemas";
+import {
+  EFFECT_SETTINGS,
+  type EffectSetting,
+  type EffectStyle,
+  effectStyle,
+  offersBomb,
+  perBomb,
+} from "@openfront/shared/EffectSettings";
 
 /**
- * Max colors the renderer can actually carry for a slot: nuke explosions
- * bind MAX_NUKE_EXPLOSION_COLORS vertex attributes (extras are dropped by
- * attributesToExplosionParams), everything else has 8 palette rows.
+ * Max colors the renderer can carry for a slot: 4 for nuke explosions (extras
+ * are dropped by attributesToExplosionParams), 8 palette rows for the rest.
  */
 export function maxColorsFor(effectType: EffectType): number {
-  return effectType === "nukeExplosion"
-    ? MAX_NUKE_EXPLOSION_COLORS
-    : EFFECT_EDITOR_MAX_COLORS;
+  return EFFECT_SETTINGS[effectType].maxColors;
 }
 
 /**
- * Attribute `type` options per effect slot. Mirrors the catalog schemas,
- * except that `spiral` (which the shared trail schema allows) is only
- * offered for nuke trails — the vortex renders as ribbon geometry that the
- * renderer builds for nukes only (see SpiralTrails); ship trails would just
- * fall back to their territory color.
+ * Whether the catalogue takes a style yet. The settings list also has styles that the game
+ * can't draw yet, and the catalogue drops an item with one of those.
  */
-export const EFFECT_EDITOR_TYPES: Record<EffectType, readonly string[]> = {
-  transportShipTrail: ["gradient", "transition"],
-  nukeTrail: ["gradient", "transition", "spiral"],
-  structures: ["gradient", "transition"],
-  warship: ["gradient", "transition"],
-  train: ["gradient", "transition"],
-  railroad: ["gradient", "transition"],
-  nukeExplosion: ["shockwave", "sparkles", "embers"],
-};
+function isInCatalogue(effectType: EffectType, style: EffectStyle): boolean {
+  const nukeType = style.bombs?.[0] ?? "atom";
+  const settings = Object.fromEntries(
+    style.settings.map((s) => [s.key, perBomb(s.default, nukeType)]),
+  );
+  const attributes = { type: style.type, nukeType, colors: [], ...settings };
+  return EffectSchema.safeParse({
+    ...{ name: "style", effectType, attributes },
+    ...{ product: null, rarity: "common" },
+  }).success;
+}
 
 /**
- * One slot's editable state. Every attribute of every `type` lives here so
- * lil-gui can bind a controller per field; `slotAttributes` picks the ones
- * the current `type` uses. Colors are "#rrggbb" strings like the catalog.
+ * Attribute `type` options per effect slot, from the settings list. `spiral`
+ * is only listed for nuke trails: the vortex renders as ribbon geometry that
+ * the renderer builds for nukes only (see SpiralTrails); ship trails would
+ * just fall back to their territory color. The retired explosions are offered
+ * too, to compare the new ones with.
+ */
+export const EFFECT_EDITOR_TYPES = Object.fromEntries(
+  EFFECT_TYPES.map((effectType) => [
+    effectType,
+    EFFECT_SETTINGS[effectType].styles
+      .filter((style) => isInCatalogue(effectType, style))
+      .map((style) => style.type),
+  ]),
+) as unknown as Record<EffectType, readonly string[]>;
+
+/** One style's slider values. */
+export type StyleValues = Record<string, number>;
+
+/**
+ * One slot's editable state. Colors are "#rrggbb" strings like the catalog.
+ * Settings are kept per style (and per bomb), since one `size` or `speed`
+ * can't suit them all; lil-gui binds to the objects in `values`.
  */
 export interface EffectSlotState {
   enabled: boolean;
@@ -58,21 +79,7 @@ export interface EffectSlotState {
   nukeType: NukeExplosionType;
   colorCount: number;
   colors: string[];
-  // gradient
-  colorSize: number;
-  movementSpeed: number;
-  // transition
-  frequency: number;
-  // spiral
-  radius: number;
-  strands: number;
-  rotationSpeed: number;
-  // nuke explosion
-  size: number;
-  speed: number;
-  thickness: number;
-  transitionSpeed: number;
-  density: number;
+  values: Record<string, StyleValues>;
 }
 
 export function defaultSlotState(effectType: EffectType): EffectSlotState {
@@ -91,35 +98,36 @@ export function defaultSlotState(effectType: EffectType): EffectSlotState {
       "#ff4d4d",
       "#ffff4d",
     ],
-    colorSize: 4,
-    movementSpeed: 10,
-    frequency: 1,
-    radius: 6,
-    strands: 3,
-    rotationSpeed: 4,
-    size: 210,
-    speed: 140,
-    thickness: 4,
-    transitionSpeed: 0,
-    density: 300,
+    values: {},
   };
 }
 
-/** The attribute fields shown for a given slot + type (for show/hide). */
-export function fieldsForType(
+/** The settings a style offers for a bomb (which only explosions look at). */
+export function settingsFor(
   effectType: EffectType,
   type: string,
-): ReadonlySet<keyof EffectSlotState> {
-  const base: (keyof EffectSlotState)[] = ["colorCount", "colors"];
-  if (effectType === "nukeExplosion") {
-    base.push("nukeType", "size", "speed", "thickness", "transitionSpeed");
-    if (type !== "shockwave") base.push("density");
-    return new Set(base);
+  nukeType: NukeExplosionType,
+): readonly EffectSetting[] {
+  const settings = effectStyle(effectType, type)?.settings ?? [];
+  return settings.filter((s) => offersBomb(s, nukeType));
+}
+
+/** The values of the slot's current style and bomb, defaults on first use. */
+export function styleValues(
+  effectType: EffectType,
+  s: EffectSlotState,
+): StyleValues {
+  const key =
+    effectType === "nukeExplosion" ? `${s.type}/${s.nukeType}` : s.type;
+  let values = s.values[key];
+  if (values === undefined) {
+    values = {};
+    for (const setting of settingsFor(effectType, s.type, s.nukeType)) {
+      values[setting.key] = perBomb(setting.default, s.nukeType);
+    }
+    s.values[key] = values;
   }
-  if (type === "transition") base.push("frequency");
-  else if (type === "spiral") base.push("radius", "strands", "rotationSpeed");
-  else base.push("colorSize", "movementSpeed");
-  return new Set(base);
+  return values;
 }
 
 /** Whether the slot is a trail (its attributes allow `spiral`). */
@@ -131,7 +139,7 @@ function isTrailEffectType(effectType: EffectType): boolean {
  * The catalog attributes described by a slot's state, validated through the
  * cosmetic schema so what the editor applies is exactly what the catalog
  * would accept. Returns null when the state doesn't validate (e.g. a
- * non-positive size) or the type isn't valid for the slot.
+ * non-positive size) or the type isn't valid for the slot or bomb.
  */
 export function slotAttributes(
   effectType: EffectType,
@@ -141,35 +149,13 @@ export function slotAttributes(
     0,
     Math.min(Math.max(Math.round(s.colorCount), 0), maxColorsFor(effectType)),
   );
-  let candidate: unknown;
-  if (effectType === "nukeExplosion") {
-    candidate = {
-      type: s.type,
-      nukeType: s.nukeType,
-      colors,
-      size: s.size,
-      speed: s.speed,
-      thickness: s.thickness,
-      transitionSpeed: s.transitionSpeed,
-      ...(s.type === "shockwave" ? {} : { density: s.density }),
-    };
-  } else if (s.type === "transition") {
-    candidate = { type: s.type, colors, frequency: s.frequency };
-  } else if (s.type === "spiral") {
-    candidate = {
-      type: s.type,
-      colors,
-      radius: s.radius,
-      strands: s.strands,
-      rotationSpeed: s.rotationSpeed,
-    };
-  } else {
-    candidate = {
-      type: s.type,
-      colors,
-      colorSize: s.colorSize,
-      movementSpeed: s.movementSpeed,
-    };
+  const style = effectStyle(effectType, s.type);
+  if (!style || !offersBomb(style, s.nukeType)) return null;
+  const values = styleValues(effectType, s);
+  const candidate: Record<string, unknown> = { type: s.type, colors };
+  if (effectType === "nukeExplosion") candidate.nukeType = s.nukeType;
+  for (const { key } of settingsFor(effectType, s.type, s.nukeType)) {
+    candidate[key] = values[key];
   }
   const schema =
     effectType === "nukeExplosion"

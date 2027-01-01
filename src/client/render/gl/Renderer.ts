@@ -9,8 +9,10 @@
  *     structure levels → bars → bloom → trails → missiles → fx → conquest → names
  */
 
-import type { Config } from "../../../core/configuration/Config";
-import type { MapLayer } from "../../../core/game/TerrainMapLoader";
+import type { MapLayer } from "@openfront/engine-api/game/MapFiles";
+import type { Config } from "@openfront/engine-lib/configuration/Config";
+import type { NukeExplosionType } from "@openfront/shared/CosmeticSchemas";
+import type { NewExplosionStyle } from "@openfront/shared/EffectSettings";
 import { translateText } from "../../Utils";
 import type { SpiralRibbon } from "../frame/SpiralTrails";
 import type {
@@ -22,6 +24,7 @@ import type {
   NameEntry,
   NukeTelegraphData,
   NukeTrajectoryData,
+  PlayerNameStatic,
   PlayerState,
   PlayerStatic,
   PlayerStatusData,
@@ -65,6 +68,7 @@ import { TrailPass } from "./passes/TrailPass";
 import { UnitPass } from "./passes/UnitPass";
 import { WorldTextPass } from "./passes/WorldTextPass";
 import type { RenderSettings } from "./RenderSettings";
+import type { SeasonalArt } from "./SeasonalArt";
 import { AffiliationPalette } from "./utils/Affiliation";
 import {
   EFFECT_PALETTE_BLOCKS,
@@ -79,6 +83,7 @@ import {
   toTarget,
   type RenderTarget,
 } from "./utils/GlUtils";
+import { type GpuMemory, trackGpuMemory } from "./utils/GpuMemory";
 import {
   createGPUResources,
   disposeGPUResources,
@@ -104,6 +109,14 @@ const SAM_RADIUS_HIGHLIGHT_TYPES = new Set([
 
 const GRID_VIEW_KEY = "renderer:grid_view_enabled";
 
+/** The GPU behind a renderer, for telemetry. */
+export interface GpuInfo {
+  /** Unmasked renderer string, "unknown" when the browser hides it. */
+  readonly renderer: string;
+  readonly maxTextureSize: number;
+  readonly memory: GpuMemory;
+}
+
 export class GPURenderer {
   private gl: WebGL2RenderingContext;
   private camera: Camera;
@@ -115,6 +128,8 @@ export class GPURenderer {
    * runs, but the map may render with black areas — the owner should warn.
    */
   readonly glLimited: { renderer: string; maxTextureSize: number } | null;
+
+  readonly gpu: GpuInfo;
 
   // Passes
   private terrainPass: TerrainPass;
@@ -210,6 +225,7 @@ export class GPURenderer {
   /** Reusable scratch buffer of {x,y,r,g,b} for the selection-box pass. */
   private readonly selectionBoxEntries: import("./passes/SelectionBoxPass").SelectionEntry[] =
     [];
+  private readonly textBoundsScratch = { minX: 0, minY: 0, maxX: 0, maxY: 0 };
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -220,6 +236,8 @@ export class GPURenderer {
     settings: RenderSettings,
     raf: typeof requestAnimationFrame = requestAnimationFrame.bind(window),
     caf: typeof cancelAnimationFrame = cancelAnimationFrame.bind(window),
+    seasonal?: SeasonalArt,
+    reducedMotion?: () => boolean,
   ) {
     this.canvas = canvas;
     // Settings are resolved (defaults + user overrides) by the caller and
@@ -241,7 +259,7 @@ export class GPURenderer {
       powerPreference: "high-performance",
     });
     if (res.gl === null) {
-      throw new GLUnavailableError(res.status, res.renderer);
+      throw new GLUnavailableError(res.status, res.renderer, res.statusMessage);
     }
     this.glLimited =
       res.status === "limited"
@@ -249,6 +267,11 @@ export class GPURenderer {
         : null;
     const gl = res.gl;
     this.gl = gl;
+    this.gpu = {
+      renderer: res.renderer,
+      maxTextureSize: Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)),
+      memory: trackGpuMemory(gl),
+    };
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
 
     const floatExt = gl.getExtension("EXT_color_buffer_float");
@@ -548,19 +571,19 @@ export class GPURenderer {
       this.res.tileTex,
       this.paletteTex,
       this.effectTex,
-      terrainBytes,
+      this.terrainBytesTex,
       this.settings,
     );
 
     // --- Range circle (ghost preview radius) ---
-    this.rangeCirclePass = new RangeCirclePass(gl);
+    this.rangeCirclePass = new RangeCirclePass(gl, this.settings);
 
     // --- SAM radius overlay (dashed green circles during build mode) ---
     this.samRadiusPass = new SAMRadiusPass(gl, mapW, this.settings);
     this.samRadiusPass.setPaletteData(paletteData);
 
     // --- Crosshair (warship placement) ---
-    this.crosshairPass = new CrosshairPass(gl);
+    this.crosshairPass = new CrosshairPass(gl, this.settings);
 
     // --- Remaining passes (unchanged from v1) ---
     this.structurePass = new StructurePass(
@@ -578,6 +601,7 @@ export class GPURenderer {
       this.effectTex,
       this.settings,
       config,
+      seasonal,
     );
     this.namePass = new NamePass(
       gl,
@@ -586,7 +610,14 @@ export class GPURenderer {
       this.settings,
       config,
     );
-    this.fxPass = new FxPass(gl, header, this.settings, config);
+    this.fxPass = new FxPass(
+      gl,
+      header,
+      this.settings,
+      config,
+      seasonal,
+      reducedMotion,
+    );
     this.barPass = new BarPass(gl, header, this.settings, config);
     this.worldTextPass = new WorldTextPass(gl, this.settings, config);
     this.worldTextPass.setMapWidth(this.mapW);
@@ -705,12 +736,24 @@ export class GPURenderer {
     this.territoryPass.applyLiveDelta(tileState, changedTiles);
   }
 
+  /** Drain all territory drip buckets to the GPU immediately. */
+  flushTileDrip(): void {
+    this.territoryPass.flushAllDripBuckets();
+  }
+
+  /** Forward live trail delta (dirty rows or changed tiles) to TrailPass. */
   uploadLiveTrailDelta(
     trailState: Uint16Array,
     dirtyRowMin: number,
     dirtyRowMax: number,
+    changedTiles?: readonly number[],
   ): void {
-    this.trailPass.applyLiveDelta(trailState, dirtyRowMin, dirtyRowMax);
+    this.trailPass.applyLiveDelta(
+      trailState,
+      dirtyRowMin,
+      dirtyRowMax,
+      changedTiles,
+    );
   }
 
   /** Adopt this tick's spiral nukeTrail ribbons (live refs from SpiralTrails). */
@@ -939,7 +982,7 @@ export class GPURenderer {
   }
 
   /** Re-resolve player name strings live (e.g. anonymous-names toggle). */
-  refreshNames(displayNames: Map<string, string>): void {
+  refreshNames(displayNames: Map<string, PlayerNameStatic>): void {
     this.namePass.refreshNames(displayNames);
   }
 
@@ -957,7 +1000,7 @@ export class GPURenderer {
     const posts: { x: number; y: number; ownerID: number }[] = [];
     const w = this.mapW;
     for (const u of units.values()) {
-      if (u.unitType === "Defense Post" && !u.underConstruction) {
+      if (u.unitType === "Defense Post" && !u.underConstruction && u.isActive) {
         posts.push({
           x: u.pos % w,
           y: (u.pos - (u.pos % w)) / w,
@@ -966,6 +1009,11 @@ export class GPURenderer {
       }
     }
     this.defenseCoveragePass.updateDefensePosts(posts);
+  }
+
+  /** Gets a player's explosion ready before its first blast, without waiting. */
+  prepareExplosion(type: NewExplosionStyle, bomb: NukeExplosionType): void {
+    this.fxPass.prepareExplosion(type, bomb);
   }
 
   applyDeadUnits(deadUnits: DeadUnitFx[]): void {
@@ -988,27 +1036,6 @@ export class GPURenderer {
     if (rects.length === 0) return;
     this.terrainPass.applyTerrainRects(rects, bytes);
     this.railroadPass.applyTerrainRects(rects, bytes);
-    // Update the shared R8UI terrain-bytes texture used by map-layer passes.
-    if (!this.terrainBytesTex) return;
-    const gl = this.gl;
-    gl.bindTexture(gl.TEXTURE_2D, this.terrainBytesTex);
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    let offset = 0;
-    for (const r of rects) {
-      gl.texSubImage2D(
-        gl.TEXTURE_2D,
-        0,
-        r.x,
-        r.y,
-        r.w,
-        r.h,
-        gl.RED_INTEGER,
-        gl.UNSIGNED_BYTE,
-        bytes,
-        offset,
-      );
-      offset += r.w * r.h;
-    }
   }
 
   /**
@@ -1026,6 +1053,11 @@ export class GPURenderer {
       highlandColor: hexToRgb(this.settings.terrain.highlandColor) ?? undefined,
       mountainColor: hexToRgb(this.settings.terrain.mountainColor) ?? undefined,
     });
+  }
+
+  /** Play a seasonal ambient effect at a tile (no-op in the normal look). */
+  spawnAmbientFx(tileRef: number): void {
+    this.fxPass.spawnAmbientFx(tileRef);
   }
 
   applyConquestEvents(events: ConquestFx[]): void {
@@ -1116,6 +1148,7 @@ export class GPURenderer {
 
   setHighlightOwner(ownerID: number): void {
     this.borderPass.setHighlightOwner(ownerID);
+    this.borderStampPass.setHighlightOwner(ownerID);
     this.territoryPass.setHighlightOwner(ownerID);
     this.namePass.setHighlightOwner(ownerID);
     this.structurePass.setHighlightOwner(ownerID);
@@ -1295,6 +1328,11 @@ export class GPURenderer {
     const ch = this.canvas.height;
     const compositingActive = this.isLightCompositingActive();
 
+    if (this.settings.passEnabled.fx) {
+      this.fxPass.tick();
+      this.fxPass.drawOffscreen(cam, zoom);
+    }
+
     if (compositingActive) {
       this.resizeSceneTargetIfNeeded(cw, ch);
       const sceneTex = toTarget(this.gl, this.sceneTarget, () =>
@@ -1343,11 +1381,15 @@ export class GPURenderer {
     gl.clearColor(bgR / 255, bgG / 255, bgB / 255, 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.disable(gl.BLEND);
-    if (pe.terrain) this.terrainPass.draw(cam);
+    if (pe.terrain) {
+      this.terrainPass.draw(cam);
+    }
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-    // Map layers sit between terrain and territory.
+    // Map layers sit between terrain and territory. Alt view hides the land
+    // ones so the terrain underneath shows.
     for (const layerPass of this.mapLayerPasses.values()) {
+      if (this.altView && layerPass.placement === 0) continue;
       layerPass.draw(cam);
     }
     if (pe.territory) this.territoryPass.draw(cam);
@@ -1384,10 +1426,7 @@ export class GPURenderer {
     if (!this.altView) this.spiralRibbonPass.draw(cam);
     if (pe.unit) this.unitPass.drawMissiles(cam);
 
-    if (pe.fx) {
-      this.fxPass.tick();
-      this.fxPass.draw(cam, zoom);
-    }
+    if (pe.fx) this.fxPass.draw(cam, zoom);
 
     // Grid shows on either trigger; names hide only under alt-view (space
     // hold), not under the persistent M-key gridView toggle.
@@ -1397,8 +1436,13 @@ export class GPURenderer {
 
     // World text (attack-troop labels, popups, ghost cost) draws on top of
     // player names so attack callouts aren't hidden behind a centered name.
-    this.worldTextPass.tick(zoom);
+    const textBounds = this.camera.getWorldBounds(100, this.textBoundsScratch);
+    this.worldTextPass.tick(zoom, textBounds);
     this.worldTextPass.draw(cam, zoom);
+
+    // The betrayal badge is a safety warning, so it sits above everything,
+    // including structures, names and world text.
+    this.crosshairPass.drawBetrayalBadge(cam);
 
     gl.disable(gl.BLEND);
   }
@@ -1472,7 +1516,12 @@ export class GPURenderer {
   // Lifecycle
   // ---------------------------------------------------------------------------
 
-  dispose(): void {
+  /**
+   * @param releaseContext Also drop the WebGL context itself. Must be false
+   *   when disposing *because* the context was lost — see the call in
+   *   MapRenderer.handleContextLost.
+   */
+  dispose({ releaseContext = true }: { releaseContext?: boolean } = {}): void {
     this.stopLoop();
     for (const p of this.mapLayerPasses.values()) p.dispose();
     this.mapLayerPasses.clear();
@@ -1527,6 +1576,8 @@ export class GPURenderer {
     // Deleting GL resources isn't enough — the context itself counts against
     // the browser's WebGL context limit until it's GC'd, which is unreliable
     // on mobile. Explicitly drop it so repeated game starts don't overflow.
-    this.gl.getExtension("WEBGL_lose_context")?.loseContext();
+    if (releaseContext) {
+      this.gl.getExtension("WEBGL_lose_context")?.loseContext();
+    }
   }
 }

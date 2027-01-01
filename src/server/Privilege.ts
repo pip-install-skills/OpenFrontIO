@@ -1,8 +1,21 @@
 import countries from "resources/countries.json";
 
-import { isTemporaryUsername } from "../core/ApiSchemas";
-import { Cosmetics, findEffectForSlot } from "../core/CosmeticSchemas";
-import { decodePatternData } from "../core/PatternDecoder";
+import { isTemporaryUsername } from "@openfront/shared/ApiSchemas";
+import {
+  Cosmetics,
+  findEffectForSlot,
+  cardTrackerNamedByStat,
+  effectiveCardBackground,
+  ownsPlayerCard,
+} from "@openfront/shared/CosmeticSchemas";
+import { decodePatternData } from "@openfront/shared/PatternDecoder";
+import {
+  isFreeTrackerStat,
+  MAX_CARD_TRACKERS,
+  PlayerCard,
+  PlayerCardRefs,
+} from "@openfront/shared/PlayerCardSchemas";
+import { shownStaffRole, type StaffRole } from "@openfront/shared/StaffTag";
 import {
   PlayerColor,
   PlayerCosmeticRefs,
@@ -11,7 +24,7 @@ import {
   PlayerEffect,
   PlayerPattern,
   PlayerSkin,
-} from "../core/Schemas";
+} from "@openfront/shared/WireSchemas";
 
 const countryCodes = countries.filter((c) => !c.restricted).map((c) => c.code);
 
@@ -46,7 +59,27 @@ type CosmeticResult =
   | { type: "forbidden"; reason: string };
 
 export interface PrivilegeChecker {
-  isAllowed(flares: string[], refs: PlayerCosmeticRefs): CosmeticResult;
+  /**
+   * Resolve the join message's cosmetic refs against the player's flares.
+   * `staffRole` comes from the game server's own account lookup, never from
+   * the refs; it becomes `cosmetics.staff` (the staff tag).
+   */
+  isAllowed(
+    flares: string[],
+    refs: PlayerCosmeticRefs,
+    staffRole?: StaffRole | null,
+  ): CosmeticResult;
+  /**
+   * The player's card as other players get it, or undefined when they don't
+   * own the card or have none equipped (no background: see
+   * effectiveCardBackground). Each other item must be owned and still in the
+   * catalogue; one that isn't is dropped on its own, never the whole card.
+   */
+  resolveCard(
+    flares: string[],
+    refs: PlayerCardRefs | null | undefined,
+    publicId: string | undefined,
+  ): PlayerCard | undefined;
   /**
    * Decide whether a player may wear the given clan tag. Members keep their
    * tag; impersonated or unverifiable tags are dropped. `ownedClanTags` are
@@ -74,7 +107,11 @@ export class PrivilegeCheckerImpl implements PrivilegeChecker {
     return decideClanTag(censoredTag, ownedClanTags, this.reservedClanTags);
   }
 
-  isAllowed(flares: string[], refs: PlayerCosmeticRefs): CosmeticResult {
+  isAllowed(
+    flares: string[],
+    refs: PlayerCosmeticRefs,
+    staffRole?: StaffRole | null,
+  ): CosmeticResult {
     const cosmetics: PlayerCosmetics = {};
     if (refs.patternName) {
       try {
@@ -137,8 +174,63 @@ export class PrivilegeCheckerImpl implements PrivilegeChecker {
     if (refs.verified === true) {
       cosmetics.verified = true;
     }
+    // From the account lookup only; refs never carry it.
+    if (staffRole) {
+      cosmetics.staff = staffRole;
+    }
 
     return { type: "allowed", cosmetics };
+  }
+
+  resolveCard(
+    flares: string[],
+    refs: PlayerCardRefs | null | undefined,
+    publicId: string | undefined,
+  ): PlayerCard | undefined {
+    if (!ownsPlayerCard(flares)) return undefined;
+    const owned = (flare: string) => flares.includes(flare);
+    const inBackgrounds = (name: string) =>
+      this.cosmetics.cardBackgrounds?.[name] !== undefined;
+    const background = effectiveCardBackground(
+      refs?.background,
+      flares,
+      inBackgrounds,
+    );
+    if (background === undefined) return undefined;
+    const card: PlayerCard = { background, trackers: [] };
+    const title = refs?.title;
+    if (
+      title !== undefined &&
+      this.cosmetics.cardTitles?.[title] !== undefined &&
+      owned(`cardTitle:${title}`)
+    ) {
+      card.title = title;
+    }
+    const taunt = refs?.taunt;
+    if (
+      taunt !== undefined &&
+      this.cosmetics.taunts?.[taunt] !== undefined &&
+      owned(`taunt:${taunt}`)
+    ) {
+      card.taunt = taunt;
+    }
+    // Like every other slot: owned AND still in the catalogue, under the one
+    // tracker rule (named by its stat, so the flare cardTracker:<name> is
+    // cardTracker:<stat>).
+    const inCatalogue = (stat: string) => {
+      const entry = this.cosmetics.cardTrackers?.[stat];
+      return entry !== undefined && cardTrackerNamedByStat(entry);
+    };
+    // Free trackers need neither.
+    card.trackers = (refs?.trackers ?? [])
+      .filter(
+        (t) =>
+          isFreeTrackerStat(t.stat) ||
+          (inCatalogue(t.stat) && owned(`cardTracker:${t.stat}`)),
+      )
+      .slice(0, MAX_CARD_TRACKERS);
+    if (publicId !== undefined) card.publicId = publicId;
+    return card;
   }
 
   // slot = effectType (trails) or nukeType (nuke explosions); see effectTypeForSlot.
@@ -254,14 +346,39 @@ export class PrivilegeCheckerImpl implements PrivilegeChecker {
 }
 
 export class FailOpenPrivilegeChecker implements PrivilegeChecker {
-  isAllowed(flares: string[], refs: PlayerCosmeticRefs): CosmeticResult {
+  // Without the catalogue no equipped item can be checked, so an owner's card
+  // shows bare (name and badge) rather than unverified items. With no card
+  // equipped there is still none to show.
+  resolveCard(
+    flares: string[],
+    refs: PlayerCardRefs | null | undefined,
+    publicId: string | undefined,
+  ): PlayerCard | undefined {
+    if (!ownsPlayerCard(flares)) return undefined;
+    if (
+      effectiveCardBackground(refs?.background, flares, () => true) ===
+      undefined
+    ) {
+      return undefined;
+    }
+    return publicId === undefined
+      ? { trackers: [] }
+      : { trackers: [], publicId };
+  }
+
+  isAllowed(
+    flares: string[],
+    refs: PlayerCosmeticRefs,
+    staffRole?: StaffRole | null,
+  ): CosmeticResult {
     // Catalog cosmetics can't be resolved without the cosmetics data, but the
     // verified intent isn't a catalog item — pass it through; the Worker's
-    // resolveVerifiedJoin decides it against the account at join.
-    return {
-      type: "allowed",
-      cosmetics: refs.verified === true ? { verified: true } : {},
-    };
+    // resolveVerifiedJoin decides it against the account at join. The staff
+    // role isn't one either: it comes from the account lookup, so it stays.
+    const cosmetics: PlayerCosmetics = {};
+    if (refs.verified === true) cosmetics.verified = true;
+    if (staffRole) cosmetics.staff = staffRole;
+    return { type: "allowed", cosmetics };
   }
 
   // No reserved-tag list while cosmetics infra is unavailable (e.g. during
@@ -326,4 +443,18 @@ export function resolveVerifiedJoin(
   }
   delete cosmetics.verified;
   return "custom";
+}
+
+/**
+ * The staff role a join wears as its staff tag: the account's role from the
+ * game server's /users/@me lookup, unless the player turned the tag off
+ * (showStaffTag false). Never read from the join message.
+ */
+export function staffRoleForJoin(
+  player: {
+    staffRole?: StaffRole | null;
+    showStaffTag?: boolean | null;
+  } | null,
+): StaffRole | null {
+  return shownStaffRole(player);
 }

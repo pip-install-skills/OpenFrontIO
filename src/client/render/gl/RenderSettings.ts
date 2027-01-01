@@ -1,3 +1,4 @@
+import { REDRAWN_EXPLOSIONS_LIVE } from "@openfront/shared/EffectSettings";
 import colorblindTheme from "./colorblind-theme.json";
 import defaultTheme from "./default-theme.json";
 import { PALETTE_NAMES } from "./GraphicsOverrides";
@@ -319,6 +320,12 @@ export interface RenderSettings {
     nukeRadiusMirv: number;
     /** Multiplier on the nuke debris sprite count (1 = default scatter). */
     debrisDensity: number;
+    /**
+     * Draw the new explosion styles, with FxBlastPass. Not in
+     * render-settings.json: createRenderSettings() sets it from
+     * REDRAWN_EXPLOSIONS_LIVE.
+     */
+    redrawnExplosions: boolean;
   };
   nukeTrajectory: {
     lineWidth: number; // px — main line stroke width
@@ -367,6 +374,24 @@ export interface RenderSettings {
     lineWidth: number; // screen px — stroke width
     duration: number; // ms — total animation lifetime
     converge: number; // 0–1 — fraction of radius consumed during animation
+  };
+  rangeCircle: {
+    allianceColorR: number; // nuke breaks an alliance, no traitor mark
+    allianceColorG: number;
+    allianceColorB: number;
+    traitorColorR: number; // flashes between white and this — nuke marks you a traitor
+    traitorColorG: number;
+    traitorColorB: number;
+    flashHz: number; // traitor flash frequency
+    traitorPulseFloor: number; // 0–1 — lowest traitor-color strength in the pulse (1 = no fade toward white)
+  };
+  betrayalBadge: {
+    halfSizePx: number; // screen px — half the badge's width/height
+    gapXPx: number; // screen px — gap between the cursor and the badge's left edge
+    gapYPx: number; // screen px — gap between the cursor and the badge's bottom edge
+    alpha: number; // 0–1 — badge opacity
+    outlineTexels: number; // status-atlas texels — reach of the dark outline
+    outlineAlpha: number; // 0–1 — strength of the dark outline
   };
   samRadius: {
     strokeWidth: number; // ring half-width in world units
@@ -448,10 +473,12 @@ export function createThemeSettings(
  * active theme JSON.
  */
 export function createRenderSettings(): RenderSettings {
-  return {
+  const settings: RenderSettings = {
     ...(JSON.parse(JSON.stringify(defaults)) as Omit<RenderSettings, "theme">),
     theme: createThemeSettings(),
   };
+  settings.fx.redrawnExplosions = REDRAWN_EXPLOSIONS_LIVE;
+  return settings;
 }
 
 /** Dump current settings to a downloadable JSON file. */

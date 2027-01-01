@@ -9,9 +9,9 @@
  * smallID lookup, tick tracking, and tile delta accumulation.
  */
 
+import { UnitType } from "@openfront/engine-api/game/GameTypes";
+import { GameUpdateType } from "@openfront/engine-api/game/GameUpdates";
 import { describe, expect, it } from "vitest";
-import { UnitType } from "../../../src/core/game/Game";
-import { GameUpdateType } from "../../../src/core/game/GameUpdates";
 import {
   makeEmptyGu,
   makeGameView,
@@ -791,6 +791,21 @@ describe("GameView.frameData() — renderer contract", () => {
     expect(game.frameData().structuresDirty).toBe(false);
   });
 
+  it("frame.structuresDirty is true when a structure is marked for deletion", () => {
+    const game = makeGameView();
+    const city = { id: 1, unitType: UnitType.City, pos: 5 };
+    const gu1 = makeEmptyGu(1);
+    gu1.updates[GameUpdateType.Unit] = [makeUnitUpdate(city)];
+    game.update(gu1);
+
+    const gu2 = makeEmptyGu(2);
+    gu2.updates[GameUpdateType.Unit] = [
+      makeUnitUpdate({ ...city, markedForDeletion: 300 }),
+    ];
+    game.update(gu2);
+    expect(game.frameData().structuresDirty).toBe(true);
+  });
+
   it("frame.relationMatrix marks same-team players as friendly (team games)", () => {
     const RELATION_FRIENDLY = 1;
     const RELATION_NEUTRAL = 0;
@@ -809,6 +824,31 @@ describe("GameView.frameData() — renderer contract", () => {
     // Cross-team players stay neutral.
     expect(relationMatrix[1 * relationSize + 3]).toBe(RELATION_NEUTRAL);
     expect(relationMatrix[3 * relationSize + 1]).toBe(RELATION_NEUTRAL);
+  });
+
+  it("frame.namesSnap is true on spawn phase end tick, false otherwise", () => {
+    const game = makeGameView();
+    // Tick 1: during spawn phase
+    game.update(makeEmptyGu(1));
+    expect(game.frameData().namesSnap).toBe(false);
+
+    // Tick 2: still during spawn phase
+    game.update(makeEmptyGu(2));
+    expect(game.frameData().namesSnap).toBe(false);
+
+    // Tick 3: spawn phase ends
+    const guSpawnEnd = makeEmptyGu(3);
+    guSpawnEnd.updates[GameUpdateType.SpawnPhaseEnd] = [
+      { type: GameUpdateType.SpawnPhaseEnd, startTick: 3 } as ReturnType<
+        typeof makeEmptyGu
+      >["updates"][typeof GameUpdateType.SpawnPhaseEnd][number],
+    ];
+    game.update(guSpawnEnd);
+    expect(game.frameData().namesSnap).toBe(true);
+
+    // Tick 4: normal gameplay tick after spawn phase
+    game.update(makeEmptyGu(4));
+    expect(game.frameData().namesSnap).toBe(false);
   });
 });
 

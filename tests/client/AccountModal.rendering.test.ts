@@ -1,5 +1,9 @@
+import type { UserMeResponse } from "@openfront/shared/ApiSchemas";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { UserMeResponse } from "../../src/core/ApiSchemas";
+import {
+  announceStaffTagSaved,
+  staffTagConfirmations,
+} from "../../src/client/StaffTagEvents";
 
 // ─── Mocks (mirrors tests/client/clan/ClanModalTestUtils.ts factories) ──────
 
@@ -18,7 +22,7 @@ vi.mock("../../src/client/Auth", () => ({
   linkSteam: vi.fn(async () => true),
   steamLogin: vi.fn(),
   logOut: vi.fn(async () => true),
-  reauthAfterCrazyGamesChange: vi.fn(async () => false),
+  reauthAfterPortalChange: vi.fn(async () => false),
   sendMagicLink: vi.fn(async () => true),
   getAuthHeader: vi.fn(async () => "Bearer test-token"),
 }));
@@ -28,9 +32,11 @@ vi.mock("../../src/client/Utils", () => ({
   showToast: vi.fn(),
   getDiscordAvatarUrl: vi.fn(() => null),
   copyToClipboard: vi.fn(),
-  renderNumber: vi.fn((n: number) => String(n)),
   getMapName: vi.fn((m: string) => m),
   renderDuration: vi.fn(() => ""),
+}));
+vi.mock("@openfront/engine-lib/Format", () => ({
+  renderNumber: vi.fn((n: number) => String(n)),
 }));
 
 vi.mock("../../src/client/CrazyGamesSDK", () => ({
@@ -55,18 +61,25 @@ vi.stubGlobal("localStorage", {
 });
 
 import { AccountModal } from "../../src/client/AccountModal";
+import { getUserMe } from "../../src/client/Api";
 import {
   discordLogin,
   googleLogin,
   linkGoogle,
   linkSteam,
 } from "../../src/client/Auth";
+import { fetchCosmetics } from "../../src/client/Cosmetics";
 
 function makeUserMe(
   overrides: Partial<UserMeResponse["user"]>,
 ): UserMeResponse {
   return {
     user: { ...overrides },
+    steamLicence: false,
+    steamLicenceSince: null,
+    noticesSeen: [],
+    pendingMessages: [],
+    pendingWarnings: [],
     player: {
       publicId: "test-player",
       adfree: false,
@@ -118,6 +131,161 @@ describe("AccountModal — rendering", () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     await modal.updateComplete;
   }
+
+  describe("the player card header", () => {
+    function withCard(owns: boolean): UserMeResponse {
+      const me = makeUserMe({ email: "a@b.c" });
+      me.player.username = "iamlewis";
+      me.player.flares = owns ? ["cardBackground:bg_pacific"] : [];
+      me.player.progress = {
+        level: 80,
+        prestige: 2,
+        legend: false,
+        xp: 204,
+        xpInLevel: 204,
+        xpForNext: 690,
+      } as unknown as UserMeResponse["player"]["progress"];
+      me.player.card = owns ? { background: "bg_pacific", trackers: [] } : null;
+      return me;
+    }
+
+    it("a failed catalogue read is retried at the next opening; a good one is kept", async () => {
+      const fetchMock = vi.mocked(fetchCosmetics);
+      fetchMock.mockClear();
+      fetchMock.mockResolvedValueOnce(null);
+      const openAsOwner = async () => {
+        modal.open();
+        await flushOpen();
+        await setLoggedInUser(withCard(true));
+        await flushOpen();
+      };
+      await openAsOwner();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      // Not on every render: offline, that would be a request loop.
+      modal.requestUpdate();
+      await flushOpen();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      modal.close();
+      fetchMock.mockResolvedValueOnce({} as never);
+      await openAsOwner();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      modal.close();
+      await openAsOwner();
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    });
+
+    it("account tab header is the player card for owners", async () => {
+      await setLoggedInUser(withCard(true));
+      expect(
+        modal.querySelector("[data-account-card-header] player-card"),
+      ).toBeTruthy();
+      expect(
+        modal.querySelector("[data-account-card-header] [data-xp-bar]"),
+      ).toBeTruthy();
+      // The header is one of the cards that animates.
+      const card = modal.querySelector(
+        "[data-account-card-header] player-card",
+      ) as unknown as { animated: boolean };
+      expect(card.animated).toBe(true);
+      expect(modal.querySelector("[data-account-edit-card]")).toBeTruthy();
+    });
+
+    describe("on the Stats tab", () => {
+      async function openStats(me: UserMeResponse): Promise<void> {
+        await setLoggedInUser(me);
+        (modal as unknown as { activeTab: string }).activeTab = "stats";
+        modal.requestUpdate();
+        await flushOpen();
+      }
+
+      it("an owner's player card heads the stats, with the XP under it", async () => {
+        await openStats(withCard(true));
+        const card = modal.querySelector(
+          "[data-profile-with-card] player-card",
+        ) as unknown as {
+          view: { username: string; badge: { level: number } };
+        } | null;
+        expect(card?.view.username).toBe("iamlewis");
+        expect(card?.view.badge.level).toBe(80);
+        expect(
+          modal.querySelector("[data-profile-with-card] [data-xp-bar]"),
+        ).toBeTruthy();
+      });
+
+      it("an owner's player card shows with progression off", async () => {
+        const me = withCard(true);
+        delete me.player.progress;
+        await openStats(me);
+        expect(modal.querySelector("player-card")).toBeTruthy();
+        expect(modal.querySelector("profile-card")).toBeNull();
+      });
+
+      it("without a card, or with none equipped, it stays the profile card", async () => {
+        await openStats(withCard(false));
+        expect(modal.querySelector("profile-card")).toBeTruthy();
+        expect(modal.querySelector("player-card")).toBeNull();
+
+        const unequipped = withCard(true);
+        unequipped.player.card = { trackers: [] };
+        await openStats(unequipped);
+        expect(modal.querySelector("profile-card")).toBeTruthy();
+        expect(modal.querySelector("player-card")).toBeNull();
+      });
+    });
+
+    it("non-owners keep the profile card header and a get-a-background link", async () => {
+      await setLoggedInUser(withCard(false));
+      expect(modal.querySelector("player-card")).toBeNull();
+      expect(modal.querySelector("profile-card")).toBeTruthy();
+      expect(
+        modal.querySelector("[data-account-get-card]")!.textContent,
+      ).toContain("account_modal.get_card_background");
+    });
+
+    it("a background alone is the card: the header is the card", async () => {
+      const me = withCard(false);
+      me.player.flares = ["cardBackground:bg_pacific"];
+      me.player.card = { background: "bg_pacific", trackers: [] };
+      await setLoggedInUser(me);
+      expect(modal.querySelector("player-card")).toBeTruthy();
+      expect(modal.querySelector("[data-account-get-card]")).toBeNull();
+    });
+
+    it("an owner with no card equipped gets the profile card, and Edit card to equip one", async () => {
+      const me = withCard(true);
+      me.player.card = { trackers: [{ stat: "wins", value: 3 }] };
+      await setLoggedInUser(me);
+      expect(modal.querySelector("player-card")).toBeNull();
+      expect(modal.querySelector("profile-card")).toBeTruthy();
+      expect(modal.querySelector("[data-account-get-card]")).toBeNull();
+      window.location.hash = "";
+      (modal.querySelector("[data-account-edit-card]") as HTMLElement).click();
+      expect(window.location.hash).toBe("#modal=inventory&tab=card");
+    });
+
+    it("Edit card opens the Inventory's Player card tab", async () => {
+      await setLoggedInUser(withCard(true));
+      window.location.hash = "";
+      (modal.querySelector("[data-account-edit-card]") as HTMLElement).click();
+      expect(window.location.hash).toBe("#modal=inventory&tab=card");
+    });
+
+    it("Get the card opens the Inventory's Player card tab too", async () => {
+      await setLoggedInUser(withCard(false));
+      window.location.hash = "";
+      (modal.querySelector("[data-account-get-card]") as HTMLElement).click();
+      expect(window.location.hash).toBe("#modal=inventory&tab=card");
+    });
+
+    it("connected accounts and the creator panel sit side by side", async () => {
+      await setLoggedInUser(withCard(true));
+      const panels = modal.querySelector("[data-account-panels]");
+      expect(panels).toBeTruthy();
+      expect(panels!.querySelector("creator-code-panel")).toBeTruthy();
+    });
+  });
 
   it("shows the Steam account (no link/login CTAs) for a Steam-primary user", async () => {
     const userMe = makeUserMe({
@@ -305,6 +473,7 @@ describe("AccountModal — rendering", () => {
 
     it("captions the provider buttons as continuing in the browser when the bridge is present", async () => {
       (window as unknown as { openfrontDesktop: unknown }).openfrontDesktop = {
+        steam: {},
         showLinkGate: vi.fn(async () => undefined),
       };
       modal.open();
@@ -354,6 +523,7 @@ describe("AccountModal — rendering", () => {
     // not.
     it("keeps the browser captions when the bridge lacks showLinkGate", async () => {
       (window as unknown as { openfrontDesktop: unknown }).openfrontDesktop = {
+        steam: {},
         linkGate: {},
       };
       modal.open();
@@ -370,6 +540,7 @@ describe("AccountModal — rendering", () => {
     // key is a prefix of the desktop one.
     it("captions the Google link button as opening the website on desktop", async () => {
       (window as unknown as { openfrontDesktop: unknown }).openfrontDesktop = {
+        steam: {},
         showLinkGate: vi.fn(async () => undefined),
       };
       await setLoggedInUser(
@@ -479,7 +650,9 @@ describe("AccountModal — rendering", () => {
   it("offers no Steam sign-in or link inside the desktop shell", async () => {
     // A shell player already holds the Steam identity through the native
     // ticket, so both surfaces would be no-ops that look like options.
-    (window as unknown as { openfrontDesktop: unknown }).openfrontDesktop = {};
+    (window as unknown as { openfrontDesktop: unknown }).openfrontDesktop = {
+      steam: {},
+    };
     await setLoggedInUser(
       makeUserMe({
         discord: {
@@ -523,5 +696,102 @@ describe("AccountModal — rendering", () => {
     const text = modal.textContent ?? "";
     expect(text).toContain("account_modal.login_no_account");
     expect(text).not.toContain("account_modal.login_email_exists");
+  });
+
+  it("takes a saved 'Show staff tag' choice for its own account, keeping the rest", async () => {
+    const me = makeUserMe({ email: "a@b.c" });
+    me.player.username = "Quill";
+    (me.player as any).staffRole = "mod";
+    (me.player as any).showStaffTag = true;
+    await setLoggedInUser(me);
+    const held = () =>
+      (modal as unknown as { userMeResponse: UserMeResponse }).userMeResponse;
+    announceStaffTagSaved({ publicId: "someone-else", showStaffTag: false });
+    expect((held().player as any).showStaffTag).toBe(true);
+    announceStaffTagSaved({
+      publicId: me.player.publicId,
+      showStaffTag: false,
+    });
+    expect((held().player as any).showStaffTag).toBe(false);
+    expect(held().player.username).toBe("Quill");
+  });
+
+  describe("its own profile reads and a 'Show staff tag' save", () => {
+    type Refresh = { refreshUserMe(): Promise<UserMeResponse | false> };
+    const staffMe = (show: boolean) => {
+      const me = makeUserMe({ email: "a@b.c" });
+      (me.player as any).staffRole = "mod";
+      (me.player as any).showStaffTag = show;
+      return me;
+    };
+    const held = () =>
+      (modal as unknown as { userMeResponse: UserMeResponse }).userMeResponse;
+    // A read held open until `land` is called with what the server says.
+    function heldRead() {
+      let land!: (me: UserMeResponse) => void;
+      vi.mocked(getUserMe).mockImplementationOnce(
+        () => new Promise((resolve) => (land = resolve)),
+      );
+      return (me: UserMeResponse) => land(me);
+    }
+    function broadcasts() {
+      const seen: (UserMeResponse | false)[] = [];
+      const listener = (e: Event) =>
+        seen.push((e as CustomEvent<UserMeResponse | false>).detail);
+      document.addEventListener("userMeResponse", listener);
+      return {
+        seen,
+        stop: () => document.removeEventListener("userMeResponse", listener),
+      };
+    }
+
+    it("applies a save confirmed while the read was out", async () => {
+      const land = heldRead();
+      const read = (modal as unknown as Refresh).refreshUserMe();
+      announceStaffTagSaved({ publicId: "test-player", showStaffTag: false });
+      const { seen, stop } = broadcasts();
+      land(staffMe(true));
+      const fresh = await read;
+      stop();
+      expect((fresh as any).player.showStaffTag).toBe(false);
+      expect((seen[0] as any).player.showStaffTag).toBe(false);
+    });
+
+    it("still applies it when the save's own re-read was broadcast first", async () => {
+      const land = heldRead();
+      const read = (modal as unknown as Refresh).refreshUserMe();
+      announceStaffTagSaved({ publicId: "test-player", showStaffTag: false });
+      // The save's follow-up read lands first and is broadcast.
+      document.dispatchEvent(
+        new CustomEvent("userMeResponse", { detail: staffMe(false) }),
+      );
+      land(staffMe(true));
+      const fresh = await read;
+      expect((fresh as any).player.showStaffTag).toBe(false);
+    });
+
+    it("keeps what the server says for a read that starts after the save", async () => {
+      announceStaffTagSaved({ publicId: "test-player", showStaffTag: false });
+      // Turned back on elsewhere (another device), so this tab never heard.
+      const land = heldRead();
+      const read = (modal as unknown as Refresh).refreshUserMe();
+      const { seen, stop } = broadcasts();
+      land(staffMe(true));
+      const fresh = await read;
+      stop();
+      expect((fresh as any).player.showStaffTag).toBe(true);
+      expect((seen[0] as any).player.showStaffTag).toBe(true);
+    });
+
+    it("adopts a read that started after the save as the server has it", () => {
+      announceStaffTagSaved({ publicId: "test-player", showStaffTag: false });
+      const before = staffTagConfirmations();
+      (
+        modal as unknown as {
+          adoptUserMe(u: UserMeResponse, b: boolean, before: number): void;
+        }
+      ).adoptUserMe(staffMe(true), false, before);
+      expect((held().player as any).showStaffTag).toBe(true);
+    });
   });
 });

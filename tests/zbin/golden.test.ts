@@ -9,9 +9,10 @@
 // A failure here means the wire format changed. Since zbin has no version byte
 // and peers are expected to run the same build, that is fine to do
 // deliberately — update the vector — but it must never happen by accident.
+import { ClientInfoSchema } from "@openfront/shared/WireSchemas";
+import { zb } from "@openfront/zbin";
 import { describe, expect, it } from "vitest";
 import { z } from "zod";
-import { zb } from "../../zbin";
 
 const hex = (b: Uint8Array) => Buffer.from(b).toString("hex");
 
@@ -121,5 +122,62 @@ describe("golden wire vectors", () => {
 
     const R = zb.object({ m: z.record(z.string(), zb.uint()) });
     expect(hex(R.serialize({ m: { a: 1 } }))).toBe("01016101");
+  });
+  // The lobby roster entry. Its presence header is TWO bytes: clanTag's null
+  // bit (bit 0), verified (presence + value), spectator (presence + value),
+  // teamIndex, levelBadge (bit 6) and cardBackground (bit 7) fill the first;
+  // staff takes bit 0 of the second. Fields follow in declaration order.
+  it("a roster entry's header is two bytes, staff last", () => {
+    const S = zb.object(ClientInfoSchema.shape);
+    // clanTag null -> bit0 (nullBit); levelBadge present -> bit6; the rest absent.
+    expect(
+      hex(
+        S.serialize({
+          clientID: "ab",
+          username: "Al",
+          clanTag: null,
+          levelBadge: 5,
+        }),
+      ),
+    ).toBe("4100" + "026162" + "02416c" + "05");
+    // cardBackground present -> bit7, its string after levelBadge.
+    expect(
+      hex(
+        S.serialize({
+          clientID: "ab",
+          username: "Al",
+          clanTag: null,
+          levelBadge: 5,
+          cardBackground: "bg",
+        }),
+      ),
+    ).toBe("c100" + "026162" + "02416c" + "05" + "026267");
+    // staff present -> second byte bit0, its enum index after cardBackground
+    // ("admin" is STAFF_ROLES[3]).
+    expect(
+      hex(
+        S.serialize({
+          clientID: "ab",
+          username: "Al",
+          clanTag: null,
+          levelBadge: 5,
+          cardBackground: "bg",
+          staff: "admin",
+        }),
+      ),
+    ).toBe("c101" + "026162" + "02416c" + "05" + "026267" + "03");
+    // "of_team", appended last (STAFF_ROLES[4]), still takes one byte.
+    expect(
+      hex(
+        S.serialize({
+          clientID: "ab",
+          username: "Al",
+          clanTag: null,
+          levelBadge: 5,
+          cardBackground: "bg",
+          staff: "of_team",
+        }),
+      ),
+    ).toBe("c101" + "026162" + "02416c" + "05" + "026267" + "04");
   });
 });

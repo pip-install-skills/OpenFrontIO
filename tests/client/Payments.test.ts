@@ -6,27 +6,40 @@ vi.mock("../../src/client/Api", () => ({
   invalidateUserMe: vi.fn(),
 }));
 
+const sessionSub = vi.hoisted(() => vi.fn((): string | null => null));
+vi.mock("../../src/client/Auth", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../src/client/Auth")>()),
+  currentSessionSub: sessionSub,
+}));
+
 vi.mock("../../src/client/Utils", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../src/client/Utils")>()),
   translateText: vi.fn((key: string) => key),
 }));
 
+import type { UserMeResponse } from "@openfront/shared/ApiSchemas";
 import type { PaymentsCheckoutResult } from "../../src/client/Api";
 import {
   createPaymentsCheckout,
   finalizeSteamOrder,
   invalidateUserMe,
 } from "../../src/client/Api";
+import { rememberPublicId } from "../../src/client/Auth";
 import {
   classifyPurchaseReturn,
   drainPendingSteamAuthorizations,
   paymentsProvider,
   purchaseOutcomeMessage,
   reportPendingSteamAuthorizations,
+  sellsOnlyThroughPlay,
+  setPurchaseAccountRefresh,
+  createInlinePaymentIntent,
+  starterPackRefusedAsUsed,
   startPurchase,
   STEAM_OVERLAY_TIMEOUT_MS,
   steamMicroTxn,
 } from "../../src/client/Payments";
+import { analytics } from "../../src/client/tracking/Analytics";
 import { translateText } from "../../src/client/Utils";
 
 const checkoutMock = createPaymentsCheckout as unknown as ReturnType<
@@ -46,7 +59,9 @@ async function tick(times = 8) {
 }
 
 /** Installs a fake desktop shell with (optionally) a Steam microtxn bridge. */
-function installShell(options: { steam?: boolean; microTxn?: boolean } = {}) {
+function installShell(
+  options: { steam?: boolean; microTxn?: boolean; overlay?: boolean } = {},
+) {
   const listeners: ((e: Authorization) => void)[] = [];
   let pending: Authorization[] = [];
   const bridge = {
@@ -71,6 +86,9 @@ function installShell(options: { steam?: boolean; microTxn?: boolean } = {}) {
             getAuthTicket: async () => ({ ok: false, reason: "unavailable" }),
             getUser: async () => null,
             ...(options.microTxn === false ? {} : { microTxn: bridge }),
+            ...(options.overlay === undefined
+              ? {}
+              : { isOverlayAttached: async () => options.overlay }),
           },
   };
   return {
@@ -175,9 +193,28 @@ describe("paymentsProvider", () => {
     expect(paymentsProvider()).toBe("steam");
   });
 
-  it("is stripe inside a desktop shell with no Steam bridge", () => {
+  // Any other shell is the Android app, which must never reach Stripe.
+  it("is google inside the Android app with the Play billing bridge", () => {
     installShell({ steam: false });
-    expect(paymentsProvider()).toBe("stripe");
+    (window as any).openfrontDesktop.playBilling = {
+      products: async () => ({ status: "ok", products: [] }),
+      purchase: async () => ({ status: "cancelled" }),
+      unconsumed: async () => ({ status: "ok", purchaseTokens: [] }),
+    };
+    expect(paymentsProvider()).toBe("google");
+    expect(sellsOnlyThroughPlay()).toBe(true);
+  });
+
+  it("is none, never stripe, inside the Android app without the bridge", () => {
+    installShell({ steam: false });
+    expect(paymentsProvider()).toBe("none");
+    expect(sellsOnlyThroughPlay()).toBe(true);
+  });
+
+  it("sells through Play nowhere else", () => {
+    expect(sellsOnlyThroughPlay()).toBe(false);
+    installShell();
+    expect(sellsOnlyThroughPlay()).toBe(false);
   });
 });
 
@@ -301,6 +338,59 @@ describe("reportPendingSteamAuthorizations", () => {
   });
 });
 
+describe("startPurchase — a desktop without the Steam overlay", () => {
+  const STEAM_URL =
+    "https://checkout.steampowered.com/checkout/approvetxn/1/?returnurl=x";
+
+  function okSteamRedirect(): PaymentsCheckoutResult {
+    const result = okRedirect(STEAM_URL);
+    if (result.ok) result.data.provider = "steam";
+    return result;
+  }
+
+  it("asks for Steam's approval page and opens it", async () => {
+    installShell({ overlay: false });
+    checkoutMock.mockResolvedValue(okSteamRedirect());
+
+    const result = await startPurchase(PACK, { navigate });
+
+    expect(result).toEqual({ outcome: "browser_approval" });
+    expect(checkoutMock).toHaveBeenCalledWith({
+      provider: "steam",
+      kind: "currency_pack",
+      packName: "starter_pack",
+      handoffs: ["redirect"],
+    });
+    expect(navigate).toHaveBeenCalledWith(STEAM_URL);
+  });
+
+  it("asks for the overlay when the shell reports one", async () => {
+    const shell = installShell({ overlay: true });
+    checkoutMock.mockResolvedValue(okOverlay());
+    finalizeMock.mockResolvedValue({ ok: true, resolution: "settled" });
+
+    const promise = startPurchase(PACK, { navigate });
+    await shell.whenListening();
+    shell.emit({ appId: 1, orderId: steamOrderIdFor(1234n), authorized: true });
+
+    expect(await promise).toEqual({ outcome: "completed" });
+    expect(checkoutMock.mock.calls[0][0]).not.toHaveProperty("handoffs");
+  });
+
+  it("re-reads the account when the game window regains focus", async () => {
+    const refresh = vi.fn();
+    setPurchaseAccountRefresh(refresh);
+    installShell({ overlay: false });
+    checkoutMock.mockResolvedValue(okSteamRedirect());
+
+    await startPurchase(PACK, { navigate });
+    expect(refresh).not.toHaveBeenCalled();
+    window.dispatchEvent(new Event("focus"));
+
+    expect(refresh).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("startPurchase — redirect handoff", () => {
   it("navigates to redirectUrl verbatim", async () => {
     const url = "https://checkout.stripe.com/c/pay/cs_test_a1?x=1&y=2#frag";
@@ -347,6 +437,67 @@ describe("startPurchase — redirect handoff", () => {
   });
 });
 
+describe("startPurchase — checkout_end", () => {
+  const buy = { kind: "currency_pack" } as const;
+
+  async function endOf(packName: string, settle?: boolean) {
+    const track = vi.spyOn(analytics(), "track").mockImplementation(() => {});
+    const shell = installShell();
+    const promise = startPurchase({ ...buy, packName }, { navigate });
+    if (settle !== undefined) {
+      await shell.whenListening();
+      shell.emit({
+        appId: 480,
+        orderId: steamOrderIdFor(1234n),
+        authorized: settle,
+      });
+    }
+    await promise;
+    const ends = track.mock.calls
+      .map((c) => c[0])
+      .filter((e) => e.event === "checkout_end");
+    track.mockRestore();
+    expect(ends).toHaveLength(1);
+    return ends[0];
+  }
+
+  it("says which try it was, and that Steam's window was turned down", async () => {
+    checkoutMock.mockResolvedValue(okOverlay("1234"));
+    for (const attempt of [1, 2]) {
+      expect(await endOf("tried_twice", false)).toEqual({
+        event: "checkout_end",
+        outcome: "cancelled",
+        provider: "steam",
+        reason: "steam_declined",
+        seconds: 0,
+        attempt,
+        order_id: "1234",
+      });
+    }
+  });
+
+  it("gives no reason for one that was paid", async () => {
+    checkoutMock.mockResolvedValue(okOverlay("1234"));
+    finalizeMock.mockResolvedValue({ ok: true, resolution: "settled" });
+    const end = await endOf("paid_once", true);
+    expect(end).toMatchObject({ outcome: "paid", order_id: "1234" });
+    expect(end).not.toHaveProperty("reason");
+  });
+
+  it("gives the refusal's code, short enough for the API to keep", async () => {
+    checkoutMock.mockResolvedValue({
+      ok: false,
+      code: "tier_change_unavailable_on_provider",
+      provider: "steam",
+      message: "",
+    } as PaymentsCheckoutResult);
+    expect(await endOf("refused")).toMatchObject({
+      outcome: "failed",
+      reason: expect.stringMatching(/^tier_change_unavailable[a-z_]{0,9}$/),
+    });
+  });
+});
+
 describe("startPurchase — Steam overlay handoff", () => {
   it("finalizes with the INTERNAL order id once Steam reports authorization", async () => {
     const shell = installShell();
@@ -378,7 +529,10 @@ describe("startPurchase — Steam overlay handoff", () => {
       authorized: false,
     });
 
-    expect(await promise).toEqual({ outcome: "cancelled" });
+    expect(await promise).toEqual({
+      outcome: "cancelled",
+      steamOrder: { item: "pack:starter_pack", orderId: "1234" },
+    });
     expect(finalizeMock).not.toHaveBeenCalled();
   });
 
@@ -780,6 +934,72 @@ describe("startPurchase — error mapping", () => {
     });
   });
 
+  it("explains a starter pack the player already bought", async () => {
+    expect(
+      await failWith({ ok: false, code: "starter_pack_used", sentAs: "me" }),
+    ).toEqual({
+      outcome: "error",
+      message: "store.starter_pack_used",
+      refetchCatalog: false,
+      // Our copy of the account is out of date.
+      refreshAccount: true,
+    });
+  });
+
+  it("remembers a used starter pack for the account that was refused", async () => {
+    for (const [refused, buy] of [
+      ["a1", () => startPurchase(PACK, { navigate })],
+      ["a2", () => createInlinePaymentIntent(PACK)],
+    ] as const) {
+      sessionSub.mockReturnValue(refused);
+      checkoutMock.mockResolvedValueOnce({
+        ok: false,
+        code: "starter_pack_item_owned",
+      });
+      await buy();
+      expect(starterPackRefusedAsUsed("starter_pack", false)).toBe(false);
+
+      // Someone else is signed in by the time the answer lands.
+      sessionSub.mockReturnValue("someone");
+      checkoutMock.mockResolvedValueOnce({
+        ok: false,
+        code: "starter_pack_used",
+        sentAs: refused,
+      });
+      await buy();
+      expect(starterPackRefusedAsUsed("starter_pack", false)).toBe(false);
+
+      sessionSub.mockReturnValue(refused);
+      expect(starterPackRefusedAsUsed("starter_pack", false)).toBe(true);
+      expect(starterPackRefusedAsUsed("another_pack", false)).toBe(false);
+    }
+  });
+
+  it("still knows the refused account while its token is missing", async () => {
+    const me = (publicId: string) =>
+      ({ player: { publicId } }) as unknown as UserMeResponse;
+    rememberPublicId("sub-a", "player-a");
+    rememberPublicId("sub-b", "player-b");
+    await failWith({ ok: false, code: "starter_pack_used", sentAs: "sub-a" });
+    sessionSub.mockReturnValue(null);
+    expect(starterPackRefusedAsUsed("starter_pack", me("player-a"))).toBe(true);
+    expect(starterPackRefusedAsUsed("starter_pack", me("player-b"))).toBe(
+      false,
+    );
+    expect(starterPackRefusedAsUsed("starter_pack", false)).toBe(false);
+  });
+
+  it("explains a starter pack with an item the player already owns", async () => {
+    expect(
+      await failWith({ ok: false, code: "starter_pack_item_owned" }),
+    ).toEqual({
+      outcome: "error",
+      message: "store.starter_pack_item_owned",
+      refetchCatalog: false,
+      refreshAccount: true,
+    });
+  });
+
   it("uses the store's own copy for a tier the player already holds", async () => {
     expect(
       await failWith({
@@ -791,6 +1011,27 @@ describe("startPurchase — error mapping", () => {
       outcome: "error",
       message: "store.already_subscribed",
       refetchCatalog: false,
+    });
+  });
+
+  it("says a tier needs the game on Steam", async () => {
+    expect(
+      await failWith({ ok: false, code: "steam_licence_required" }),
+    ).toEqual({
+      outcome: "error",
+      message: "store.steam_licence_required",
+      refetchCatalog: false,
+    });
+  });
+
+  it("points a past_due subscriber at the billing portal", async () => {
+    expect(
+      await failWith({ ok: false, code: "subscription_past_due" }),
+    ).toEqual({
+      outcome: "error",
+      message: "store.subscription_past_due",
+      refetchCatalog: false,
+      manageBilling: true,
     });
   });
 
@@ -915,6 +1156,12 @@ describe("purchaseOutcomeMessage", () => {
     expect(
       purchaseOutcomeMessage({ outcome: "redirecting" }, "store.ok"),
     ).toBeNull();
+  });
+
+  it("tells a player without the overlay to approve in their browser", () => {
+    expect(
+      purchaseOutcomeMessage({ outcome: "browser_approval" }, "store.ok"),
+    ).toBe("store.steam_browser_approval");
   });
 
   it("uses the caller's success message when the purchase completed", () => {

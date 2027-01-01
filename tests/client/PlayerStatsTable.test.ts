@@ -11,8 +11,8 @@ vi.mock("../../src/client/Utils", async (importOriginal) => {
   };
 });
 
+import type { PlayerStats } from "@openfront/engine-api/StatsSchemas";
 import { PlayerStatsTable } from "../../src/client/components/baseComponents/stats/PlayerStatsTable";
-import type { PlayerStats } from "../../src/core/StatsSchemas";
 
 /**
  * Distinct values per slot so a shifted column is always visible: no two
@@ -220,5 +220,20 @@ describe("PlayerStatsTable", () => {
     expect(columnsOf(table, "player_stats_table.diplomacy_stats")).toEqual({
       "player_stats_table.betrayals": "0",
     });
+  });
+
+  it("uses auto table layout with nowrap inside horizontal scroll on mobile", async () => {
+    const table = await renderTable(undefined);
+    const tables = table.querySelectorAll("table");
+
+    expect(tables.length).toBeGreaterThan(0);
+    for (const el of tables) {
+      expect(el.classList.contains("table-auto")).toBe(true);
+      expect(el.classList.contains("whitespace-nowrap")).toBe(true);
+      expect(el.classList.contains("md:table-fixed")).toBe(true);
+      expect(el.parentElement?.classList.contains("overflow-x-auto")).toBe(
+        true,
+      );
+    }
   });
 });

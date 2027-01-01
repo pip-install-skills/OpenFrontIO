@@ -13,12 +13,12 @@
  */
 import "./Shims"; // Browser-global shims for client code
 
+import { UnitType } from "@openfront/engine-api/game/GameTypes";
 import { performance } from "perf_hooks";
 import { describe, expect, it } from "vitest";
 import { SAMRadiusPass } from "../../../src/client/render/gl/passes/SamRadiusPass";
 import { createRenderSettings } from "../../../src/client/render/gl/RenderSettings";
 import { UnitState } from "../../../src/client/render/types/Renderer";
-import { UnitType } from "../../../src/core/game/Game";
 import { GcTracker, summarizeGcEvents } from "../fullgame/GcProfiler";
 import { TickStats } from "../fullgame/Profiler";
 
@@ -42,6 +42,7 @@ function createWebGL2Stub(): WebGL2RenderingContext {
     COMPILE_STATUS: 0x8b81,
     LINK_STATUS: 0x8b82,
 
+    isContextLost: () => false,
     createProgram: () => dummyProgram,
     createShader: () => dummyShader,
     shaderSource: () => {},
@@ -140,6 +141,7 @@ function createMockSAMStructures(
       targetTile: null,
       troops: 0,
       missileTimerQueue: [],
+      lastDeparture: 0,
       level,
       veterancy: 0,
       hasTrainStation: false,

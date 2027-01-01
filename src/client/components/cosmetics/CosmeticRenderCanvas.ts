@@ -1,18 +1,21 @@
-import { base64url } from "jose";
-import { html, LitElement, nothing, PropertyValues } from "lit";
-import { customElement, property, state } from "lit/decorators.js";
 import {
   Effect,
   isNukeExplosionEffect,
   NukeExplosionAttributes,
   Pattern,
   Skin,
-} from "../../../core/CosmeticSchemas";
-import { decodePatternData } from "../../../core/PatternDecoder";
-import { ResolvedCosmetic } from "../../Cosmetics";
+} from "@openfront/shared/CosmeticSchemas";
+import { decodePatternData } from "@openfront/shared/PatternDecoder";
+import { base64url } from "jose";
+import { html, LitElement, nothing, PropertyValues } from "lit";
+import { customElement, property, state } from "lit/decorators.js";
+import type { PreviewBlasts } from "../../cosmetic-preview/api";
+import type { ResolvedCosmetic } from "../../Cosmetics";
 import {
   CosmeticPreviewConfig,
   CosmeticPreviewRenderer,
+  type PreviewTeams,
+  PreviewZoomLevel,
 } from "../../render/preview/CosmeticPreviewRenderer";
 import { loadPreviewMap } from "../../render/preview/loadPreviewMap";
 import {
@@ -23,8 +26,11 @@ import {
   UT_TRANSPORT,
   UT_WARSHIP,
 } from "../../render/types/UnitType";
-import { translateText } from "../../Utils";
+import { translateText } from "../../Translate";
 import { attributesToExplosionParams } from "../../WebGLFrameBuilder";
+
+/** How much closer than other skins a small pattern is seen. */
+const SMALL_SKIN_ZOOM = 2.2;
 
 /**
  * CosmeticRenderCanvas — Lit component hosting the live WebGL2 preview viewport.
@@ -33,7 +39,8 @@ import { attributesToExplosionParams } from "../../WebGLFrameBuilder";
  * - Manages WebGL context lifecycle and continuous rendering loop.
  * - Smooth pointer drag panning (with button click filtering) and scroll wheel zoom.
  * - Keyboard WASD/Arrow navigation; zoom is driven by the host modal via zoomIn()/zoomOut().
- * - Interactive single / 5-nuke salvo mode toggle for atom bomb explosions.
+ * - Interactive single / 5-nuke salvo mode toggle for atom bomb explosions, unless
+ *   the host chooses with setBlasts().
  */
 @customElement("cosmetic-render-canvas")
 export class CosmeticRenderCanvas extends LitElement {
@@ -43,8 +50,47 @@ export class CosmeticRenderCanvas extends LitElement {
   @property({ attribute: false })
   customColors: string[] | null = null;
 
+  /** Drawn instead of a pattern's catalog data: its team-game form. */
+  @property({ attribute: false })
+  patternData: string | null = null;
+
   @property({ attribute: false })
   salvoEnabled = false;
+
+  // Set only by the cosmetic-preview package, which shows one cosmetic after
+  // another on the same canvas: a change to the same scene then updates what
+  // is playing and keeps the camera. The store opens a fresh canvas per
+  // preview and leaves this off.
+  @property({ attribute: false })
+  reuseScene = false;
+
+  // Also the package's: see CosmeticPreviewRenderer. Read once, when the
+  // renderer is made.
+  @property({ attribute: false })
+  redrawnExplosions = false;
+
+  // Also the package's: called when it can't draw, with the reason. The store has
+  // enough with the message shown in the picture's place.
+  @property({ attribute: false })
+  onError: ((message: string) => void) | null = null;
+
+  // What the playback controls asked for, for a renderer not made yet.
+  private speed = 1;
+  private zoomLevel: PreviewZoomLevel = "normal";
+  /** Whether setZoom has been called: its host lets the person choose. */
+  private hasDistances = false;
+  /** The shown skin's own distance: small patterns are seen closer. */
+  private skinZoom = 1.0;
+
+  /** What setBlasts asked for. Until then, the salvo toggle decides. */
+  @state()
+  private blasts: PreviewBlasts | null = null;
+
+  /** The teams of a team game, or null for free-for-all. */
+  private teams: PreviewTeams | null = null;
+
+  /** The canvas that this one plays in step with, whether or not it draws yet. */
+  private partner: CosmeticRenderCanvas | null = null;
 
   @state()
   private hasError = false;
@@ -72,12 +118,21 @@ export class CosmeticRenderCanvas extends LitElement {
     try {
       const map = await loadPreviewMap();
       if (!this.isConnected) return;
-      this.renderer = new CosmeticPreviewRenderer(this.canvas, map);
+      this.renderer = new CosmeticPreviewRenderer(this.canvas, map, {
+        redrawnExplosions: this.redrawnExplosions,
+      });
+      this.renderer.setSpeed(this.speed);
+      if (this.hasDistances) this.renderer.fitSubjects();
+      this.renderer.setZoomLevel(this.zoomLevel);
+      if (this.blasts !== null) this.renderer.setBlasts(this.blasts);
+      if (this.teams !== null) this.renderer.setTeams(this.teams);
       this.applyCosmetic();
+      this.linkRenderers();
       this.startLoop();
     } catch (e) {
-      console.error("Failed to init cosmetic preview renderer:", e);
+      console.warn("Failed to init cosmetic preview renderer:", e);
       this.hasError = true;
+      this.onError?.(e instanceof Error ? e.message : String(e));
     }
   }
 
@@ -85,15 +140,21 @@ export class CosmeticRenderCanvas extends LitElement {
     super.updated(changedProps);
     if (changedProps.has("resolved") && this.renderer) {
       this.applyCosmetic();
-    } else if (changedProps.has("customColors") && this.renderer) {
-      if (this.customColors && this.customColors.length > 0) {
-        this.renderer.setPreviewColors(this.customColors);
-      } else if (this.resolved) {
-        // Back to the catalog colors without re-framing the camera. Only
-        // skins/patterns get custom colors, so this never clears an effect.
-        const catalog = this.buildPreviewConfig(this.resolved);
-        this.renderer.setPreviewColors(catalog.effectColors ?? []);
-      }
+    } else if (
+      (changedProps.has("customColors") || changedProps.has("patternData")) &&
+      this.renderer &&
+      this.resolved
+    ) {
+      // Anything not overridden goes back to the catalog's, without
+      // re-framing the camera. Only skins/patterns get custom colors, so
+      // this never clears an effect.
+      const catalog = this.buildPreviewConfig(this.resolved);
+      this.renderer.setPreviewColors(
+        this.customColors?.length
+          ? this.customColors
+          : (catalog.effectColors ?? []),
+        this.patternData ?? catalog.patternData,
+      );
     }
     if (changedProps.has("salvoEnabled") && this.renderer) {
       this.renderer.setSalvoMode(this.salvoEnabled);
@@ -105,6 +166,7 @@ export class CosmeticRenderCanvas extends LitElement {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+    this.playWith(null);
     this.renderer?.dispose();
     this.renderer = null;
     super.disconnectedCallback();
@@ -137,22 +199,32 @@ export class CosmeticRenderCanvas extends LitElement {
     if (this.customColors && this.customColors.length > 0) {
       config.effectColors = this.customColors;
     }
-    config.salvoMode = this.salvoEnabled;
-    this.renderer.setCosmetic(config);
-
-    if (config.mode === "SKIN") {
-      const isSmall = this.checkIsSmallSkin(this.resolved);
-      if (isSmall) {
-        this.targetZoom = 2.2;
-        this.autoZoomStartTime = performance.now();
-        this.isAutoZooming = true;
-      } else {
-        this.targetZoom = 1.0;
-        this.isAutoZooming = false;
-        this.renderer.zoomTo(1.0);
-      }
+    if (this.patternData !== null) config.patternData = this.patternData;
+    config.salvoMode = this.blasts === null && this.salvoEnabled;
+    if (this.reuseScene) {
+      if (this.renderer.updateCosmetic(config) !== "reframe") return;
     } else {
-      this.isAutoZooming = false;
+      this.renderer.setCosmetic(config);
+    }
+
+    this.skinZoom =
+      config.mode === "SKIN" && this.checkIsSmallSkin(this.resolved)
+        ? SMALL_SKIN_ZOOM
+        : 1.0;
+    this.isAutoZooming = false;
+    if (config.mode !== "SKIN") return;
+    if (
+      this.zoomLevel === "normal" &&
+      this.skinZoom !== 1.0 &&
+      !this.hasDistances
+    ) {
+      // Eases in from the plain distance.
+      this.renderer.setZoomLevel("normal");
+      this.targetZoom = this.skinZoom;
+      this.autoZoomStartTime = performance.now();
+      this.isAutoZooming = true;
+    } else {
+      this.renderer.setZoomLevel(this.zoomLevel, this.skinZoom);
     }
   }
 
@@ -228,6 +300,53 @@ export class CosmeticRenderCanvas extends LitElement {
     this.renderer?.zoomBy(0.8);
   }
 
+  replay(): void {
+    this.renderer?.replay();
+  }
+
+  setSpeed(speed: number): void {
+    this.speed = speed;
+    this.renderer?.setSpeed(speed);
+  }
+
+  setZoom(level: PreviewZoomLevel): void {
+    this.zoomLevel = level;
+    this.isAutoZooming = false;
+    this.hasDistances = true;
+    this.renderer?.fitSubjects();
+    this.renderer?.setZoomLevel(level, this.skinZoom);
+  }
+
+  setBlasts(blasts: PreviewBlasts): void {
+    this.blasts = blasts;
+    this.renderer?.setBlasts(blasts);
+  }
+
+  setTeams(teams: PreviewTeams | null): void {
+    this.teams = teams;
+    this.renderer?.setTeams(teams);
+  }
+
+  /** Play in step with another canvas, instead of the one before. Null ends it. */
+  playWith(other: CosmeticRenderCanvas | null): void {
+    for (const canvas of [this, other]) {
+      if (!canvas?.partner) continue;
+      canvas.renderer?.playWith(null);
+      canvas.partner.partner = null;
+      canvas.partner = null;
+    }
+    if (!other) return;
+    this.partner = other;
+    other.partner = this;
+    this.linkRenderers();
+  }
+
+  /** Once both can draw: until then, each plays on its own. */
+  private linkRenderers(): void {
+    const other = this.partner?.renderer;
+    if (other) this.renderer?.playWith(other);
+  }
+
   private handleToggleSalvo = (e: MouseEvent): void => {
     e.stopPropagation();
     e.preventDefault();
@@ -271,7 +390,7 @@ export class CosmeticRenderCanvas extends LitElement {
             resolved.colorPalette.primaryColor,
             resolved.colorPalette.secondaryColor,
           ]
-        : ["#3b82f6", "#1d4ed8"];
+        : undefined; // the renderer has colours for it, by the mode
       return {
         mode: "SKIN",
         patternData: pattern?.pattern,
@@ -385,32 +504,36 @@ export class CosmeticRenderCanvas extends LitElement {
       <canvas class="block h-full w-full pointer-events-none"></canvas>
 
       <!-- Salvo Mode Toggle for Atom Bomb -->
-      ${this.isAtomBombExplosion()
-        ? html`
-            <div
-              class="absolute top-3 left-3 z-20 select-none pointer-events-auto"
-            >
-              <button
-                type="button"
-                aria-label=${translateText("store.preview_salvo_toggle")}
-                title=${translateText("store.preview_salvo_toggle")}
-                @click=${this.handleToggleSalvo}
-                class="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-zinc-900/90 backdrop-blur-md border border-white/20 text-xs font-bold text-white hover:bg-zinc-800 transition active:scale-95 shadow-lg cursor-pointer"
+      ${
+        this.blasts === null && this.isAtomBombExplosion()
+          ? html`
+              <div
+                class="absolute top-3 left-3 z-20 select-none pointer-events-auto"
               >
-                <span
-                  class="inline-block w-2 h-2 rounded-full ${this.salvoEnabled
-                    ? "bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.8)] animate-pulse"
-                    : "bg-zinc-500"}"
-                ></span>
-                <span
-                  >${translateText("store.preview_salvo_count", {
-                    count: this.salvoEnabled ? 5 : 1,
-                  })}</span
+                <button
+                  type="button"
+                  aria-label=${translateText("store.preview_salvo_toggle")}
+                  title=${translateText("store.preview_salvo_toggle")}
+                  @click=${this.handleToggleSalvo}
+                  class="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-zinc-900/90 backdrop-blur-md border border-white/20 text-xs font-bold text-white hover:bg-zinc-800 transition active:scale-95 shadow-lg cursor-pointer"
                 >
-              </button>
-            </div>
-          `
-        : nothing}
+                  <span
+                    class="inline-block w-2 h-2 rounded-full ${
+                      this.salvoEnabled
+                        ? "bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.8)] animate-pulse"
+                        : "bg-zinc-500"
+                    }"
+                  ></span>
+                  <span
+                    >${translateText("store.preview_salvo_count", {
+                      count: this.salvoEnabled ? 5 : 1,
+                    })}</span
+                  >
+                </button>
+              </div>
+            `
+          : nothing
+      }
     </div>`;
   }
 }

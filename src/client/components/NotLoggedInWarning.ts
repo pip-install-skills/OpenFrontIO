@@ -1,7 +1,10 @@
+import { UserMeResponse } from "@openfront/shared/ApiSchemas";
 import { LitElement, html } from "lit";
 import { customElement, state } from "lit/decorators.js";
-import { UserMeResponse } from "../../core/ApiSchemas";
 import { responseHasLinkedIdentity } from "../AccountIdentity";
+import { on, whileConnected } from "../Lifecycle";
+import { openSignIn } from "../tracking/LoginTracking";
+import { lastUserMeResponse } from "../UserMeBroadcast";
 import { translateText } from "../Utils";
 
 @customElement("not-logged-in-warning")
@@ -23,20 +26,17 @@ export class NotLoggedInWarning extends LitElement {
     return this;
   }
 
-  connectedCallback() {
-    super.connectedCallback();
-    document.addEventListener(
-      "userMeResponse",
-      this._onUserMe as EventListener,
-    );
+  constructor() {
+    super();
+    whileConnected(this, () => on(document, "userMeResponse", this._onUserMe));
   }
 
-  disconnectedCallback() {
-    super.disconnectedCallback();
-    document.removeEventListener(
-      "userMeResponse",
-      this._onUserMe as EventListener,
-    );
+  connectedCallback() {
+    super.connectedCallback();
+    // It's part of the store, which loads on demand, usually after Main's
+    // broadcast went out.
+    const last = lastUserMeResponse();
+    if (last !== null) this.linked = responseHasLinkedIdentity(last.response);
   }
 
   render() {
@@ -44,12 +44,12 @@ export class NotLoggedInWarning extends LitElement {
     // result warns.
     if (this.linked !== false) return html``;
 
-    return html`<div class="no-crazygames flex items-center">
+    return html`<div class="no-game-portal flex items-center">
       <button
         class="px-4 py-2 text-xs font-bold uppercase tracking-wider transition-colors duration-200 rounded-lg bg-red-500/20 text-red-400 border border-red-500/30 cursor-pointer hover:bg-red-500/30"
         data-i18n="common.not_logged_in"
         @click=${() => {
-          window.showPage?.("page-account");
+          openSignIn("not_logged_in");
         }}
       >
         ${translateText("common.not_logged_in")}

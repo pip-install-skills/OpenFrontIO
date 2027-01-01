@@ -1,17 +1,18 @@
+import { EventBus } from "@openfront/shared/EventBus";
 import { LitElement, css, html } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
-import { EventBus } from "../../../core/EventBus";
-import {
-  PERFORMANCE_OVERLAY_KEY,
-  USER_SETTINGS_CHANGED_EVENT,
-  UserSettings,
-} from "../../../core/game/UserSettings";
 import { Controller } from "../../Controller";
 import {
   TickMetricsEvent,
   TogglePerformanceOverlayEvent,
 } from "../../InputHandler";
 import type { LangSelector } from "../../LangSelector";
+import { all, type Cleanup, on } from "../../Lifecycle";
+import {
+  PERFORMANCE_OVERLAY_KEY,
+  USER_SETTINGS_CHANGED_EVENT,
+  UserSettings,
+} from "../../UserSettings";
 import { translateText } from "../../Utils";
 import { FrameProfiler } from "../FrameProfiler";
 
@@ -24,7 +25,9 @@ export class PerformanceOverlay extends LitElement implements Controller {
   public userSettings!: UserSettings;
 
   private subscribedEventBus: EventBus | null = null;
-  private isUserSettingsListenerAttached: boolean = false;
+  private stopSettings: Cleanup | null = null;
+  private stopDrag: Cleanup | null = null;
+  private stopResize: Cleanup | null = null;
 
   @state()
   private currentFPS: number = 0;
@@ -508,27 +511,19 @@ export class PerformanceOverlay extends LitElement implements Controller {
       this.subscribedEventBus = this.eventBus;
     }
 
-    if (!this.isUserSettingsListenerAttached) {
-      globalThis.addEventListener(
-        `${USER_SETTINGS_CHANGED_EVENT}:${PERFORMANCE_OVERLAY_KEY}`,
-        this.onUserSettingsChanged as EventListener,
-      );
-      this.isUserSettingsListenerAttached = true;
-    }
+    this.stopSettings ??= on(
+      globalThis,
+      `${USER_SETTINGS_CHANGED_EVENT}:${PERFORMANCE_OVERLAY_KEY}`,
+      this.onUserSettingsChanged,
+    );
   }
 
   disconnectedCallback(): void {
     super.disconnectedCallback();
 
     this.stopFpsLoop();
-
-    if (this.isUserSettingsListenerAttached) {
-      globalThis.removeEventListener(
-        `${USER_SETTINGS_CHANGED_EVENT}:${PERFORMANCE_OVERLAY_KEY}`,
-        this.onUserSettingsChanged as EventListener,
-      );
-      this.isUserSettingsListenerAttached = false;
-    }
+    this.stopSettings?.();
+    this.stopSettings = null;
 
     if (this.subscribedEventBus) {
       this.subscribedEventBus.off(
@@ -544,20 +539,8 @@ export class PerformanceOverlay extends LitElement implements Controller {
       this.copyStatusTimeoutId = null;
     }
 
-    if (this.resizeState) {
-      globalThis.removeEventListener("pointermove", this.onResizePointerMove);
-      globalThis.removeEventListener("pointerup", this.onResizePointerUp);
-      globalThis.removeEventListener("pointercancel", this.onResizePointerUp);
-      this.resizeState = null;
-    }
-
-    if (this.dragState) {
-      globalThis.removeEventListener("pointermove", this.onDragPointerMove);
-      globalThis.removeEventListener("pointerup", this.onDragPointerUp);
-      globalThis.removeEventListener("pointercancel", this.onDragPointerUp);
-      this.dragState = null;
-      this.isDragging = false;
-    }
+    this.endResize();
+    this.endDrag();
   }
 
   setVisible(visible: boolean) {
@@ -570,20 +553,23 @@ export class PerformanceOverlay extends LitElement implements Controller {
       this.stopFpsLoop();
     }
 
-    if (!visible && this.resizeState) {
-      globalThis.removeEventListener("pointermove", this.onResizePointerMove);
-      globalThis.removeEventListener("pointerup", this.onResizePointerUp);
-      globalThis.removeEventListener("pointercancel", this.onResizePointerUp);
-      this.resizeState = null;
+    if (!visible) {
+      this.endResize();
+      this.endDrag();
     }
+  }
 
-    if (!visible && this.dragState) {
-      globalThis.removeEventListener("pointermove", this.onDragPointerMove);
-      globalThis.removeEventListener("pointerup", this.onDragPointerUp);
-      globalThis.removeEventListener("pointercancel", this.onDragPointerUp);
-      this.dragState = null;
-      this.isDragging = false;
-    }
+  private endDrag() {
+    this.stopDrag?.();
+    this.stopDrag = null;
+    this.dragState = null;
+    this.isDragging = false;
+  }
+
+  private endResize() {
+    this.stopResize?.();
+    this.stopResize = null;
+    this.resizeState = null;
   }
 
   private handleClose() {
@@ -639,13 +625,7 @@ export class PerformanceOverlay extends LitElement implements Controller {
 
   private onDragPointerUp = (e: PointerEvent) => {
     if (!this.dragState || e.pointerId !== this.dragState.pointerId) return;
-
-    globalThis.removeEventListener("pointermove", this.onDragPointerMove);
-    globalThis.removeEventListener("pointerup", this.onDragPointerUp);
-    globalThis.removeEventListener("pointercancel", this.onDragPointerUp);
-
-    this.dragState = null;
-    this.isDragging = false;
+    this.endDrag();
   };
 
   private handleDragPointerDown = (e: PointerEvent) => {
@@ -661,9 +641,12 @@ export class PerformanceOverlay extends LitElement implements Controller {
       },
     };
 
-    globalThis.addEventListener("pointermove", this.onDragPointerMove);
-    globalThis.addEventListener("pointerup", this.onDragPointerUp);
-    globalThis.addEventListener("pointercancel", this.onDragPointerUp);
+    this.stopDrag?.();
+    this.stopDrag = all(
+      on(globalThis, "pointermove", this.onDragPointerMove),
+      on(globalThis, "pointerup", this.onDragPointerUp),
+      on(globalThis, "pointercancel", this.onDragPointerUp),
+    );
   };
 
   private onResizePointerMove = (e: PointerEvent) => {
@@ -689,12 +672,8 @@ export class PerformanceOverlay extends LitElement implements Controller {
   private onResizePointerUp = (e: PointerEvent) => {
     if (!this.resizeState || e.pointerId !== this.resizeState.pointerId) return;
 
-    globalThis.removeEventListener("pointermove", this.onResizePointerMove);
-    globalThis.removeEventListener("pointerup", this.onResizePointerUp);
-    globalThis.removeEventListener("pointercancel", this.onResizePointerUp);
-
     this.overlayWidthPx = this.resizeState.pendingWidthPx;
-    this.resizeState = null;
+    this.endResize();
   };
 
   private handleResizePointerDown = (e: PointerEvent) => {
@@ -713,9 +692,12 @@ export class PerformanceOverlay extends LitElement implements Controller {
       pendingWidthPx: startWidth,
     };
 
-    globalThis.addEventListener("pointermove", this.onResizePointerMove);
-    globalThis.addEventListener("pointerup", this.onResizePointerUp);
-    globalThis.addEventListener("pointercancel", this.onResizePointerUp);
+    this.stopResize?.();
+    this.stopResize = all(
+      on(globalThis, "pointermove", this.onResizePointerMove),
+      on(globalThis, "pointerup", this.onResizePointerUp),
+      on(globalThis, "pointercancel", this.onResizePointerUp),
+    );
   };
 
   private handleReset = () => {
@@ -1203,116 +1185,140 @@ export class PerformanceOverlay extends LitElement implements Controller {
             <span>${this.tickDelayAvg.toFixed(2)}ms</span>
             (${this.uiText.maxLabel} <span>${this.tickDelayMax}ms</span>)
           </div>
-          ${this.layerStats.size
-            ? html`<div class="layers-section">
-                <div class="performance-line section-header">
-                  <span>${this.uiText.layersHeader}</span>
-                  <button
-                    class="collapse-button"
-                    @click=${this.toggleRenderLayersExpanded}
-                    title=${this.renderLayersExpanded
-                      ? this.uiText.collapse
-                      : this.uiText.expand}
-                  >
-                    ${this.renderLayersExpanded ? "▾" : "▸"}
-                  </button>
-                </div>
-                <div class="performance-line">
-                  ${translateText("performance_overlay.render_layers_summary", {
-                    frames: this.renderLastTickFrameCount,
-                    ms: this.renderLastTickLayerTotalMs.toFixed(2),
-                  })}
-                </div>
-                ${this.renderLayersExpanded
-                  ? html`<div class="layer-row table-header" style="--pct: 0%;">
-                        <span class="layer-name"></span>
-                        <span class="layer-metrics">
-                          ${this.uiText.renderLayersTableHeader}
-                        </span>
-                      </div>
-                      ${renderLayersToShow.map((layer) => {
-                        const width = Math.min(
-                          100,
-                          (layer.avg / maxLayerAvg) * 100 || 0,
-                        );
-                        const perTickRenderMs =
-                          this.renderLastTickLayerDurations[layer.name] ?? 0;
-                        const perTickRenderAvgMs =
-                          this.renderPerTickLayerStats.get(layer.name)?.avg ??
-                          0;
-                        const isInactive = perTickRenderMs <= 0.01;
-                        const title = `${layer.name} | last tick render: ${perTickRenderMs.toFixed(
-                          2,
-                        )}ms`;
-                        return html`<div
-                          class="layer-row ${isInactive ? "inactive" : ""}"
-                          style="--pct: ${width}%;"
-                          title=${title}
-                        >
-                          <span class="layer-name" title=${layer.name}
-                            >${layer.name}
-                          </span>
-                          <span class="layer-metrics">
-                            ${layer.avg.toFixed(2)} / ${layer.max.toFixed(2)}ms
-                            | ${perTickRenderAvgMs.toFixed(2)}ms
-                          </span>
-                        </div>`;
-                      })}`
-                  : html``}
-              </div>`
-            : html``}
-          ${this.tickLayerStats.size
-            ? html`<div class="layers-section">
-                <div class="performance-line section-header">
-                  <span>${this.uiText.tickLayersHeader}</span>
-                  <button
-                    class="collapse-button"
-                    @click=${this.toggleTickLayersExpanded}
-                    title=${this.tickLayersExpanded
-                      ? this.uiText.collapse
-                      : this.uiText.expand}
-                  >
-                    ${this.tickLayersExpanded ? "▾" : "▸"}
-                  </button>
-                </div>
-                <div class="performance-line">
-                  ${translateText("performance_overlay.tick_layers_summary", {
-                    count: this.tickLayerLastCount,
-                    ms: this.tickLayerLastTotalMs.toFixed(2),
-                  })}
-                </div>
-                ${this.tickLayersExpanded
-                  ? html`<div class="layer-row table-header" style="--pct: 0%;">
-                        <span class="layer-name"></span>
-                        <span class="layer-metrics">
-                          ${this.uiText.tickLayersTableHeader}
-                        </span>
-                      </div>
-                      ${tickLayersToShow.map((layer) => {
-                        const width = Math.min(
-                          100,
-                          (layer.avg / maxTickLayerAvg) * 100 || 0,
-                        );
-                        const lastTickMs =
-                          this.tickLayerLastDurations[layer.name] ?? 0;
-                        const isInactive = lastTickMs <= 0.01;
-                        const title = `${layer.name} | last tick: ${lastTickMs.toFixed(2)}ms`;
-                        return html`<div
-                          class="layer-row ${isInactive ? "inactive" : ""}"
-                          style="--pct: ${width}%;"
-                          title=${title}
-                        >
-                          <span class="layer-name" title=${layer.name}
-                            >${layer.name}</span
+          ${
+            this.layerStats.size
+              ? html`<div class="layers-section">
+                  <div class="performance-line section-header">
+                    <span>${this.uiText.layersHeader}</span>
+                    <button
+                      class="collapse-button"
+                      @click=${this.toggleRenderLayersExpanded}
+                      title=${
+                        this.renderLayersExpanded
+                          ? this.uiText.collapse
+                          : this.uiText.expand
+                      }
+                    >
+                      ${this.renderLayersExpanded ? "▾" : "▸"}
+                    </button>
+                  </div>
+                  <div class="performance-line">
+                    ${translateText(
+                      "performance_overlay.render_layers_summary",
+                      {
+                        frames: this.renderLastTickFrameCount,
+                        ms: this.renderLastTickLayerTotalMs.toFixed(2),
+                      },
+                    )}
+                  </div>
+                  ${
+                    this.renderLayersExpanded
+                      ? html`<div
+                            class="layer-row table-header"
+                            style="--pct: 0%;"
                           >
-                          <span class="layer-metrics">
-                            ${layer.avg.toFixed(2)} / ${layer.max.toFixed(2)}ms
-                          </span>
-                        </div>`;
-                      })}`
-                  : html``}
-              </div>`
-            : html``}
+                            <span class="layer-name"></span>
+                            <span class="layer-metrics">
+                              ${this.uiText.renderLayersTableHeader}
+                            </span>
+                          </div>
+                          ${renderLayersToShow.map((layer) => {
+                            const width = Math.min(
+                              100,
+                              (layer.avg / maxLayerAvg) * 100 || 0,
+                            );
+                            const perTickRenderMs =
+                              this.renderLastTickLayerDurations[layer.name] ??
+                              0;
+                            const perTickRenderAvgMs =
+                              this.renderPerTickLayerStats.get(layer.name)
+                                ?.avg ?? 0;
+                            const isInactive = perTickRenderMs <= 0.01;
+                            const title = `${layer.name} | last tick render: ${perTickRenderMs.toFixed(
+                              2,
+                            )}ms`;
+                            return html`<div
+                              class="layer-row ${isInactive ? "inactive" : ""}"
+                              style="--pct: ${width}%;"
+                              title=${title}
+                            >
+                              <span class="layer-name" title=${layer.name}
+                                >${layer.name}
+                              </span>
+                              <span class="layer-metrics">
+                                ${layer.avg.toFixed(2)} /
+                                ${layer.max.toFixed(2)}ms |
+                                ${perTickRenderAvgMs.toFixed(2)}ms
+                              </span>
+                            </div>`;
+                          })}`
+                      : html``
+                  }
+                </div>`
+              : html``
+          }
+          ${
+            this.tickLayerStats.size
+              ? html`<div class="layers-section">
+                  <div class="performance-line section-header">
+                    <span>${this.uiText.tickLayersHeader}</span>
+                    <button
+                      class="collapse-button"
+                      @click=${this.toggleTickLayersExpanded}
+                      title=${
+                        this.tickLayersExpanded
+                          ? this.uiText.collapse
+                          : this.uiText.expand
+                      }
+                    >
+                      ${this.tickLayersExpanded ? "▾" : "▸"}
+                    </button>
+                  </div>
+                  <div class="performance-line">
+                    ${translateText("performance_overlay.tick_layers_summary", {
+                      count: this.tickLayerLastCount,
+                      ms: this.tickLayerLastTotalMs.toFixed(2),
+                    })}
+                  </div>
+                  ${
+                    this.tickLayersExpanded
+                      ? html`<div
+                            class="layer-row table-header"
+                            style="--pct: 0%;"
+                          >
+                            <span class="layer-name"></span>
+                            <span class="layer-metrics">
+                              ${this.uiText.tickLayersTableHeader}
+                            </span>
+                          </div>
+                          ${tickLayersToShow.map((layer) => {
+                            const width = Math.min(
+                              100,
+                              (layer.avg / maxTickLayerAvg) * 100 || 0,
+                            );
+                            const lastTickMs =
+                              this.tickLayerLastDurations[layer.name] ?? 0;
+                            const isInactive = lastTickMs <= 0.01;
+                            const title = `${layer.name} | last tick: ${lastTickMs.toFixed(2)}ms`;
+                            return html`<div
+                              class="layer-row ${isInactive ? "inactive" : ""}"
+                              style="--pct: ${width}%;"
+                              title=${title}
+                            >
+                              <span class="layer-name" title=${layer.name}
+                                >${layer.name}</span
+                              >
+                              <span class="layer-metrics">
+                                ${layer.avg.toFixed(2)} /
+                                ${layer.max.toFixed(2)}ms
+                              </span>
+                            </div>`;
+                          })}`
+                      : html``
+                  }
+                </div>`
+              : html``
+          }
         </div>
       </div>
     `;

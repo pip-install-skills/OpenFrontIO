@@ -6,6 +6,8 @@
  * find-all-references.
  */
 
+import type { NukeExplosionType } from "@openfront/shared/CosmeticSchemas";
+
 // ---------------------------------------------------------------------------
 // Individual unit type constants
 // ---------------------------------------------------------------------------
@@ -49,10 +51,31 @@ export const NUKE_TYPES: ReadonlySet<string> = new Set([
   UT_MIRV,
 ]);
 
+/**
+ * Detonating bomb → nuke-explosion slot. Only these unit types explode; a plain
+ * MIRV splits and never detonates.
+ */
+export const UNIT_TYPE_TO_NUKE_TYPE: Readonly<
+  Record<string, NukeExplosionType>
+> = {
+  [UT_ATOM_BOMB]: "atom",
+  [UT_HYDROGEN_BOMB]: "hydro",
+  [UT_MIRV_WARHEAD]: "mirvWarhead",
+};
+
 /** Nuke types whose rendered position is interpolated lastPos→pos each render
  *  frame (UnitPass). Their trails stamp only up to lastPos so the tail never
  *  leads the smoothly-moving missile. */
 export const SMOOTHED_NUKE_TYPES: ReadonlySet<string> = new Set([
+  UT_ATOM_BOMB,
+  UT_HYDROGEN_BOMB,
+  UT_MIRV,
+  UT_MIRV_WARHEAD,
+]);
+
+/** Units that leave a trail on the map (TrailManager). */
+export const TRAIL_TYPES: ReadonlySet<string> = new Set([
+  UT_TRANSPORT,
   UT_ATOM_BOMB,
   UT_HYDROGEN_BOMB,
   UT_MIRV,

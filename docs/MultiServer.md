@@ -498,6 +498,15 @@ blue for a game that lived on a host its list could not name.
   rest of boot, and the list is refreshed every 30s on success. Each fetch
   is bounded (4s), so offline singleplayer waits seconds at worst and never
   hangs.
+- **A hidden tab does not beat, and neither does one in a match.** A beat
+  that comes due while `document.hidden`, or while a match is running
+  (`setServerListInGame`, called from `Main.setInGameSignal`), is skipped
+  and runs when the pause lifts — never sooner than it was due, so switching
+  tabs or leaving a match adds no requests. Nobody can click Join from
+  either state, the desktop status bar hides itself in-game, a running game
+  already knows its server, and `ensureServerList()` serves the cached list
+  whatever its age, so the only cost is a list that is revalidated on return
+  instead of while nobody was looking.
 - **Failed attempts back off.** `retryDelayMs(consecutiveFailures)` is the
   schedule, and it is a pure function so it can be read without a clock: 10s
   after the first unanswered attempt, doubling on each further consecutive
@@ -975,7 +984,7 @@ turns into the "update available" prompt.
    version as `latest` once its servers have registered. Landed (#5369);
    detailed below.
 5. **API (not bound by the cut):** the registry, check-in, `GET
-/cluster.json`, set-latest, admin rollback, and a static-page Worker on
+   /cluster.json`, set-latest, admin rollback, and a static-page Worker on
    the site hostname reading only the public bucket (`/v/<commit>/…`
    immutable, everything else `latest`'s page, `/desktop/*.json`).
 
@@ -1001,14 +1010,17 @@ behind a load balancer, else `<subdomain>.<domain>`; the version is the
 | `sites/<site>/v/<short>/desktop/release.json` | `RenderDesktopDescriptor.ts`                   |
 | `sites/<site>/v/<short>/desktop/version.json` | `RenderDesktopDescriptor.ts --version-pointer` |
 | `sites/<site>/v/<short>/root-files.json`      | the build (`writeRootFilesIndex`)              |
-| `sites/<site>/v/<short>/root/<path>`          | copied from `static/`, one per index entry     |
 
 Everything in `resources/public/` (the policy pages, `robots.txt`, `ads.txt`,
 `press/`, and Apple Pay's `.well-known/` file) is served verbatim at the site
 root. The site Worker has no origin behind it, so it serves these from R2:
-`root-files.json` maps each path to its content type (plus a `"<dir>/"` entry
-for a directory with an `index.html`), and the Worker serves exactly what it
-lists. To publish a new root file, add it to `resources/public/`.
+`root-files.json` maps each path to its content type and a content-addressed
+key, `_assets/root/<dir>/<name>.<hash><ext>` (plus a `"<dir>/"` entry for a
+directory with an `index.html`, carrying that file's key), and the Worker
+serves exactly what it lists. The build writes a copy of each file at its key,
+and `update.sh` checks and uploads those with the other hashed assets, so only
+a root file whose bytes changed is uploaded again. To publish a new root file,
+add it to `resources/public/`.
 
 Both renderers run inside the freshly built image with the live container's
 env file, exactly as the replay shell already does, so what is published is

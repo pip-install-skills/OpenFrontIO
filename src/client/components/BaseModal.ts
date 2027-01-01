@@ -1,5 +1,6 @@
-import { html, LitElement, TemplateResult } from "lit";
+import { html, LitElement, type PropertyValues, TemplateResult } from "lit";
 import { property, query, state } from "lit/decorators.js";
+import { type Cleanup, on } from "../Lifecycle";
 import { modalRouter } from "../ModalRouter";
 import "./baseComponents/Modal";
 import type { OModal, OModalTab } from "./baseComponents/Modal";
@@ -17,7 +18,11 @@ export interface ModalConfig {
   hideCloseButton?: boolean;
   alwaysMaximized?: boolean;
   maxWidth?: string;
+  sidePanel?: boolean;
   hideTabs?: boolean;
+  showScrollToTop?: boolean;
+  /** Keep room for the scrollbar, so content doesn't shift when it comes and goes. */
+  stableScrollbar?: boolean;
 }
 
 /**
@@ -121,11 +126,12 @@ export abstract class BaseModal extends LitElement {
 
   // ---- Rendering ----
 
-  createRenderRoot() {
+  createRenderRoot(): HTMLElement {
     return this;
   }
 
-  protected willUpdate(): void {
+  protected willUpdate(changed: PropertyValues): void {
+    super.willUpdate(changed);
     // Default the active tab so the highlight is correct on first render,
     // before open() runs (matters for inline modals rendered on page mount).
     const tabs = this.modalConfig().tabs ?? [];
@@ -148,6 +154,9 @@ export abstract class BaseModal extends LitElement {
         ?hideCloseButton=${cfg.hideCloseButton ?? true}
         ?alwaysMaximized=${cfg.alwaysMaximized ?? false}
         maxWidth=${cfg.maxWidth ?? ""}
+        ?sidePanel=${cfg.sidePanel ?? false}
+        ?showScrollToTop=${cfg.showScrollToTop ?? false}
+        ?stableScrollbar=${cfg.stableScrollbar ?? false}
         .tabs=${cfg.hideTabs ? [] : tabs}
         .activeTab=${this.activeTab}
         .onTabChange=${(key: string) => this.setActiveTab(key)}
@@ -155,14 +164,16 @@ export abstract class BaseModal extends LitElement {
         ${headerSlot ? html`<div slot="header">${headerSlot}</div>` : null}
         ${body}
       </o-modal>
-      ${this.closeConfirm
-        ? html`<confirm-dialog
-            .message=${this.closeConfirm.message}
-            variant="warning"
-            @confirm=${() => this.settleCloseConfirm(true)}
-            @cancel=${() => this.settleCloseConfirm(false)}
-          ></confirm-dialog>`
-        : null}
+      ${
+        this.closeConfirm
+          ? html`<confirm-dialog
+              .message=${this.closeConfirm.message}
+              variant="warning"
+              @confirm=${() => this.settleCloseConfirm(true)}
+              @cancel=${() => this.settleCloseConfirm(false)}
+            ></confirm-dialog>`
+          : null
+      }
     `;
   }
 
@@ -170,6 +181,14 @@ export abstract class BaseModal extends LitElement {
 
   public isOpen(): boolean {
     return this.isModalOpen;
+  }
+
+  /** Open, and the last opened of the modals still open: Escape's to close. */
+  protected isTopModal(): boolean {
+    return (
+      this.isModalOpen &&
+      BaseModal.escapeStack[BaseModal.escapeStack.length - 1] === this
+    );
   }
 
   /**
@@ -216,6 +235,7 @@ export abstract class BaseModal extends LitElement {
           window.showPage?.(pageId);
         }
         this.style.pointerEvents = "auto";
+        this.modalEl?.syncScrollToTop();
       } else {
         this.modalEl?.open();
       }
@@ -237,6 +257,7 @@ export abstract class BaseModal extends LitElement {
 
     if (this.inline) {
       this.style.pointerEvents = "none";
+      this.modalEl?.resetScrollToTop();
       if (window.showPage) {
         window.showPage?.("page-play");
       }
@@ -290,8 +311,15 @@ export abstract class BaseModal extends LitElement {
     super.disconnectedCallback();
   }
 
+  private static escapeStack: BaseModal[] = [];
+  private stopEscapeKey: Cleanup | null = null;
+
   private handleKeyDown = async (e: KeyboardEvent) => {
-    if (e.key === "Escape" && this.isModalOpen) {
+    if (
+      e.key === "Escape" &&
+      this.isModalOpen &&
+      BaseModal.escapeStack[BaseModal.escapeStack.length - 1] === this
+    ) {
       e.preventDefault();
       const confirmed = await this.confirmBeforeClose();
       // Bail if a parallel close() already closed us while we awaited.
@@ -304,12 +332,17 @@ export abstract class BaseModal extends LitElement {
 
   protected registerEscapeHandler() {
     this.isModalOpen = true;
-    window.addEventListener("keydown", this.handleKeyDown);
+    BaseModal.escapeStack = BaseModal.escapeStack.filter((m) => m !== this);
+    BaseModal.escapeStack.push(this);
+    this.stopEscapeKey?.();
+    this.stopEscapeKey = on(window, "keydown", this.handleKeyDown);
   }
 
   protected unregisterEscapeHandler() {
     this.isModalOpen = false;
-    window.removeEventListener("keydown", this.handleKeyDown);
+    BaseModal.escapeStack = BaseModal.escapeStack.filter((m) => m !== this);
+    this.stopEscapeKey?.();
+    this.stopEscapeKey = null;
   }
 
   protected renderLoadingSpinner(
@@ -340,15 +373,19 @@ export function renderLoadingSpinner(
       class="flex flex-col items-center justify-center p-12 text-white h-full min-h-[400px]"
     >
       <div
-        class="w-12 h-12 border-4 ${spinnerColorClasses[
-          spinnerColor
-        ]} rounded-full animate-spin mb-4"
+        class="w-12 h-12 border-4 ${
+          spinnerColorClasses[spinnerColor]
+        } rounded-full animate-spin mb-4"
       ></div>
-      ${message
-        ? html`<p class="text-white/60 font-medium tracking-wide animate-pulse">
-            ${message}
-          </p>`
-        : ""}
+      ${
+        message
+          ? html`<p
+              class="text-white/60 font-medium tracking-wide animate-pulse"
+            >
+              ${message}
+            </p>`
+          : ""
+      }
     </div>
   `;
 }

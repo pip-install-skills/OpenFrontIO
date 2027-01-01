@@ -1,26 +1,29 @@
+import { UserMeResponse } from "@openfront/shared/ApiSchemas";
+import { sanitizeClanTag } from "@openfront/shared/SharedUtil";
+import type { StaffRole } from "@openfront/shared/StaffTag";
 import { html, LitElement } from "lit";
 import { customElement, property, state } from "lit/decorators.js";
+import { unsafeSVG } from "lit/directives/unsafe-svg.js";
+import maskIcon from "../../resources/images/MaskIcon.svg?raw";
 import { translateText } from "../client/Utils";
-import { UserMeResponse } from "../core/ApiSchemas";
-import { sanitizeClanTag } from "../core/Util";
-import {
-  MAX_CLAN_TAG_LENGTH,
-  MAX_USERNAME_LENGTH,
-  MIN_CLAN_TAG_LENGTH,
-  MIN_USERNAME_LENGTH,
-  validateClanTag,
-  validateUsername,
-} from "../core/validations/username";
 import { getUserMe, invalidateUserMe } from "./Api";
 import { checkClanTagOwnership } from "./ClanApi";
+import { staffTagTemplate } from "./components/StaffTag";
 import { verifiedBadge } from "./components/ui/VerifiedBadge";
-import { crazyGamesSDK } from "./CrazyGamesSDK";
+import {
+  broadcastFreshUserMe,
+  fetchCosmetics,
+  profileReadSession,
+} from "./Cosmetics";
+import { gamePortal } from "./GamePortal";
 import { showInGameAlert, showInGameConfirm } from "./InGameModal";
+import { all, on, whileConnected } from "./Lifecycle";
 import {
   accountNameHeld,
   accountVerifiedName,
   clampUsername,
   genAnonUsername,
+  generateRandomPlayerName,
   LAPSE_NOTICE_KEY,
   lapseNoticeMarker,
   looksGenerated,
@@ -30,7 +33,44 @@ import {
   type ClaimGrace,
   type ResolvedPlayerName,
 } from "./PlayerName";
+import {
+  STAFF_TAG_SAVED_EVENT,
+  type StaffTagSaved,
+  staffTagConfirmations,
+  staffTagProfileRead,
+  staffTagReadEpoch,
+  staffTagShowUnknown,
+  withLatestStaffTag,
+  withSaveSince,
+} from "./StaffTagEvents";
+import {
+  saveStaffTag,
+  STAFF_TAG_SAVES_CHANGED_EVENT,
+  staffTagHidesOut,
+  staffTagMaybeShown,
+  staffTagSavesSettled,
+} from "./StaffTagSave";
+import {
+  parseSteamGrantStore,
+  STEAM_GRANT_NOTICE_KEY,
+  steamGrantEnded,
+  steamGrantEndedShown,
+} from "./SteamGrantNotices";
 import { steamSDK } from "./SteamSDK";
+import {
+  ANONYMIZE_TOGGLE_KEY,
+  RANDOM_NAME_STYLE_KEY,
+  USER_SETTINGS_CHANGED_EVENT,
+  UserSettings,
+} from "./UserSettings";
+import {
+  MAX_CLAN_TAG_LENGTH,
+  MAX_USERNAME_LENGTH,
+  MIN_CLAN_TAG_LENGTH,
+  MIN_USERNAME_LENGTH,
+  validateClanTag,
+  validateUsername,
+} from "./validations/username";
 
 interface LangSelectorLike {
   currentLang?: string;
@@ -40,6 +80,8 @@ interface LangSelectorLike {
 
 const usernameKey: string = "username";
 const clanTagKey: string = "clanTag";
+// The longest a join waits for a "Show staff tag" save still out.
+export const STAFF_TAG_JOIN_WAIT_MS = 2000;
 const useVerifiedNameKey: string = "useVerifiedName";
 // "The stored username is one we generated, not one the player chose." Written
 // alongside the name itself; see usernameIsGenerated.
@@ -53,6 +95,17 @@ const verifiedDefaultAllowedKey: string = "verifiedNameDefaultAllowed";
 // Defined in PlayerName so boot sequencing can read the same key — it has to
 // ask whether a notice is owed before this component writes it.
 const lapseNoticeKey: string = LAPSE_NOTICE_KEY;
+// The at-risk reminder the player closed, as its claimGraceCloseMarker. The
+// at-risk phase has no end date of its own — it lasts until someone takes the
+// name, which can be months — so a close that only held for the session put
+// the banner back over the homepage on every launch, indefinitely.
+const claimGraceDismissedKey: string = "verifiedClaimGraceDismissed";
+// Each lapse has its own usernameClaimExpiresAt, so a close saved for one lapse
+// never hides the next, even when this browser never saw the resubscribe in
+// between — and no account has to clear another account's saved close.
+function claimGraceCloseMarker(grace: ClaimGrace): string {
+  return `${lapseNoticeMarker(grace)}@${grace.expiresAt.getTime()}`;
+}
 // setTimeout stores its delay in a 32-bit signed int. Anything larger does not
 // saturate — Node warns and fires after 1ms.
 const MAX_TIMEOUT_MS = 2_147_483_647;
@@ -81,10 +134,10 @@ const CLAN_MEMBERSHIP_EVENTS = ["clan-joined", ...CLAN_REMOVED_EVENTS];
 // It has to be recorded rather than recomputed: one boot later the new profile
 // has a stored username too and would be indistinguishable from an old one, so
 // a re-mount or a reload would revoke the default it had just granted.
-function resolveVerifiedDefaultCohort(onCrazyGames: boolean): void {
-  // CrazyGames never persists a username (see validateAndStore), so there is
+function resolveVerifiedDefaultCohort(onGamePortal: boolean): void {
+  // A portal never persists a username (see validateAndStore), so there is
   // no history to read, and verifiedActive is gated off there regardless.
-  if (onCrazyGames) return;
+  if (onGamePortal) return;
   if (localStorage.getItem(verifiedDefaultAllowedKey) !== null) return;
   // An answered preference makes the default moot either way; record the
   // decision anyway so this never re-runs against a profile that has since
@@ -117,7 +170,7 @@ const NAME_BOX =
 // box; the span only lands on the same pixel when it sizes from font metrics
 // too. Any fixed leading drifts a pixel under some fonts.
 const NAME_TEXT =
-  "text-xl/[normal] sm:text-2xl/[normal] font-medium tracking-wider " +
+  "text-xl/[normal] sm:text-2xl/[normal] sm:compact:text-xl/[normal] font-medium tracking-wider " +
   "[text-shadow:0_1px_2px_rgba(0,0,0,0.9)]";
 
 @customElement("username-input")
@@ -127,6 +180,10 @@ export class UsernameInput extends LitElement {
   // Playing under the account's verified bare name (sub-only). The free-form
   // name stays in baseUsername/localStorage so unchecking restores it.
   @state() private verifiedActive: boolean = false;
+  // Per-game random name toggle (anti-sniping). Preserves baseUsername in
+  // localStorage so turning it off restores the player's saved custom name.
+  @state() private anonymizeActive: boolean = false;
+  @state() private anonymizedName: string = "";
   private userMe: UserMeResponse | false | null = null;
   // The raw Steam persona, once it lands. Kept alongside the free-form name so
   // resolution sees the same inputs the seed did (see resolvedName).
@@ -146,11 +203,26 @@ export class UsernameInput extends LitElement {
   // grace value itself only changes on account events, which a sitting client
   // never receives.
   private claimGraceTimer: ReturnType<typeof setTimeout> | null = null;
+  // The reminder the player closed, as its claimGraceCloseMarker: keyed on the
+  // phase so closing "reserved until" never silences "can be taken now", and
+  // on the lapse's expiry so a later lapse of the same name shows again.
+  // Closing the 30-day countdown lasts the session, so it returns next launch;
+  // closing the at-risk reminder is remembered (claimGraceDismissedKey),
+  // because that phase never ends on its own.
+  @state() private claimGraceDismissed: string | null = localStorage.getItem(
+    claimGraceDismissedKey,
+  );
 
-  // Clans aren't supported on CrazyGames — hide the tag input and never submit one.
-  private readonly onCrazyGames = crazyGamesSDK.isOnCrazyGames();
+  // Clans aren't supported on portals — hide the tag input and never submit one.
+  private readonly onGamePortal = gamePortal.isOnGamePortal();
+  // Whether the name is kept across page loads. Not on Poki or CrazyGames, so
+  // a logout (a reload) there drops the account name. VIVERSE keeps it like
+  // the web, so a name the player typed survives the next session; there the
+  // account name only replaces a name we put in (see applyPortalUsername).
+  private readonly keepsName =
+    !this.onGamePortal || gamePortal.name() === "viverse";
   // Steam identity is fixed for the session (no login/logout events like
-  // CrazyGames), so it's only used to seed the name once in connectedCallback.
+  // the portals), so it's only used to seed the name once in connectedCallback.
   private readonly onSteam = steamSDK.isOnSteam();
 
   @property({ type: String }) validationError: string = "";
@@ -162,6 +234,27 @@ export class UsernameInput extends LitElement {
   // What the picker's free-text field shows. Separate from clanTag so it can
   // stay empty while a listed clan is selected (see toggleClanMenu).
   @state() private clanDraft: string = "";
+  // Typed into the free-text field since the menu opened and not yet
+  // committed (see commitClanDraft).
+  private clanDraftEdited = false;
+  // The clan tag as the menu opened, put back when the menu closes with the
+  // staff tag shown and an unfinished typed tag (see commitClanDraft).
+  private clanTagAtOpen: string | null = null;
+  // Staff only: the account's staff role and "Show staff tag", from
+  // /users/@me and confirmed saves (null role: not staff, no staff option).
+  @state() private staffTag: {
+    publicId: string | null;
+    role: StaffRole | null;
+    show: boolean;
+  } = { publicId: null, role: null, show: true };
+  // The choice a save from this menu is out for, kept over profile reads
+  // until it settles, and the number of the newest such save.
+  private staffTagPending: { publicId: string; show: boolean } | null = null;
+  private staffTagSaves = 0;
+  // While saves from this menu are out: the stored choice as last known
+  // (before the first of them, or confirmed since). A failed newest save
+  // goes back to it.
+  private staffTagStored = true;
   private _isValid: boolean = true;
   private _lastValidatedLang: string | null = null;
 
@@ -175,12 +268,14 @@ export class UsernameInput extends LitElement {
   // membership the newer one just corrected.
   private userMeGen = 0;
 
-  // Resolves once the one-shot Steam name-seed has settled (or immediately for
-  // non-Steam players). The join flow awaits this before reading getUsername()
-  // so a fast join can't start the game under the generated anon name before
-  // the Steam persona lands. Always resolves — never rejects — so a failed or
-  // slow getUser() falls back to the generated name instead of blocking.
-  private steamSeedReady: Promise<void> = Promise.resolve();
+  // Resolves once the one-shot Steam name-seed (or, where a portal's name is
+  // kept, the account name lookup) has settled, and immediately for everyone
+  // else. The join flow awaits this before reading getUsername() so a fast
+  // join can't start the game under the generated anon name before the Steam
+  // persona lands, or under an earlier VIVERSE account's name before this
+  // one's arrives. Always resolves — never rejects — so a failed or slow
+  // lookup falls back to the name in hand instead of blocking.
+  private seedReady: Promise<void> = Promise.resolve();
 
   // Remove static styles since we're using Tailwind
 
@@ -193,14 +288,37 @@ export class UsernameInput extends LitElement {
     super();
     // Before anything can write a username: this reads the absence of one as
     // "this profile is new", and loadStoredUsername destroys that evidence.
-    resolveVerifiedDefaultCohort(this.onCrazyGames);
+    resolveVerifiedDefaultCohort(this.onGamePortal);
     // Account state for the verified-name toggle. Same document-level pattern
     // as AccountModal; Main dispatches this after auth resolves and on
-    // CrazyGames sign-in.
+    // portal sign-in.
     document.addEventListener("userMeResponse", (event: Event) => {
       this.userMe = (event as CustomEvent).detail as UserMeResponse | false;
+      this.readStaffTag(this.userMe);
       this.applyVerifiedPreference();
     });
+    whileConnected(this, () =>
+      all(
+        ...CLAN_MEMBERSHIP_EVENTS.map((type) =>
+          on(document, type, this.handleClanMembershipChange),
+        ),
+        on(document, STAFF_TAG_SAVED_EVENT, this.onStaffTagSaved),
+        on(document, STAFF_TAG_SAVES_CHANGED_EVENT, this.onStaffTagSaving),
+        on(document, "pointerdown", this.handleDocumentPointerDown, {
+          capture: true,
+        }),
+        on(
+          globalThis,
+          `${USER_SETTINGS_CHANGED_EVENT}:${ANONYMIZE_TOGGLE_KEY}`,
+          this.handleAnonymizeSettingChange,
+        ),
+        on(
+          globalThis,
+          `${USER_SETTINGS_CHANGED_EVENT}:${RANDOM_NAME_STYLE_KEY}`,
+          this.handleRandomNameStyleChange,
+        ),
+      ),
+    );
   }
 
   // The clans this player belongs to, for the tag picker. Empty when signed
@@ -241,6 +359,9 @@ export class UsernameInput extends LitElement {
     // the page-load snapshot.
     if (opts.fresh) invalidateUserMe();
     const gen = ++this.userMeGen;
+    const confirmedBefore = staffTagConfirmations();
+    const readStarted = staffTagReadEpoch();
+    const stillOurs = profileReadSession();
     return getUserMe().then((me) => {
       // Superseded: a newer refresh is in flight and will do this itself.
       if (gen !== this.userMeGen) return false;
@@ -249,25 +370,32 @@ export class UsernameInput extends LitElement {
       // dropping the player to their free-form name. An expired session is
       // not this: clearing the session announces itself (see Auth).
       if (me === false) return false;
+      // Signed out or another account since it started: not this bar's.
+      if (!stillOurs(me)) return false;
       this.userMe = me;
+      // A fresh read says what is stored; a cached one may be older.
+      if (opts.fresh) staffTagProfileRead(me.player.publicId, readStarted);
+      this.readStaffTag(withSaveSince(me, confirmedBefore));
       this.applyVerifiedPreference();
       return true;
     });
   }
 
   private toggleClanMenu = () => {
-    this.clanMenuOpen = !this.clanMenuOpen;
     if (this.clanMenuOpen) {
-      this.refreshMembership({ fresh: true });
-      // Tracked separately from clanTag so typing a tag that matches a listed
-      // clan doesn't blank the field mid-keystroke.
-      const active = this.clanTag.toUpperCase();
-      this.clanDraft = this.myClans().some(
-        (c) => c.tag.toUpperCase() === active,
-      )
-        ? ""
-        : this.clanTag;
+      this.closeClanMenu();
+      return;
     }
+    this.clanMenuOpen = true;
+    this.clanDraftEdited = false;
+    this.clanTagAtOpen = this.clanTag;
+    this.refreshMembership({ fresh: true });
+    // Tracked separately from clanTag so typing a tag that matches a listed
+    // clan doesn't blank the field mid-keystroke.
+    const active = this.clanTag.toUpperCase();
+    this.clanDraft = this.myClans().some((c) => c.tag.toUpperCase() === active)
+      ? ""
+      : this.clanTag;
   };
 
   // Bound for the element's lifetime rather than with the menu, so no stray
@@ -275,12 +403,12 @@ export class UsernameInput extends LitElement {
   private handleDocumentPointerDown = (e: Event) => {
     if (!this.clanMenuOpen) return;
     if (e.composedPath().includes(this)) return;
-    this.clanMenuOpen = false;
+    this.closeClanMenu();
   };
 
   private handleClanMenuKeydown(e: KeyboardEvent) {
     if (e.key !== "Escape") return;
-    this.clanMenuOpen = false;
+    this.closeClanMenu();
     this.querySelector<HTMLElement>("#clan-tag-button")?.focus();
   }
 
@@ -289,21 +417,190 @@ export class UsernameInput extends LitElement {
   private selectClan(tag: string | null) {
     this.clanTag = tag ?? "";
     this.clanDraft = "";
+    this.clanDraftEdited = false;
     this.clanMenuOpen = false;
     this.validateAndStore();
     this.startClanCheck();
+    // Choosing a clan tag (or none) over the staff tag.
+    void this.showStaffTag(false);
+  }
+
+  private closeClanMenu() {
+    this.commitClanDraft();
+    this.clanMenuOpen = false;
+  }
+
+  // A valid tag typed into the free-text field is a choice of that tag over
+  // the staff tag: made once, when it is entered (Enter, leaving the field
+  // or closing the menu), not on each keystroke. Leaving it empty or invalid
+  // changes nothing.
+  private commitClanDraft() {
+    if (!this.clanDraftEdited) return;
+    this.clanDraftEdited = false;
+    const draft = this.clanDraft;
+    if (draft === "" || !validateClanTag(draft).isValid) {
+      this.restoreClanTag();
+      return;
+    }
+    void this.showStaffTag(false);
+  }
+
+  // Each keystroke in the free-text field sets the clan tag. With the staff
+  // tag shown, one left empty or invalid would quietly drop the clan (or
+  // block play) behind a button that shows the staff tag, so the clan tag
+  // from when the menu opened goes back.
+  private restoreClanTag() {
+    const before = this.clanTagAtOpen;
+    if (before === null || this.shownStaffRole() === null) return;
+    if (this.clanTag === before) return;
+    this.clanTag = before;
+    const listed = this.myClans().some(
+      (c) => c.tag.toUpperCase() === before.toUpperCase(),
+    );
+    this.clanDraft = listed ? "" : before;
+    this.validateAndStore();
+    this.startClanCheck();
+  }
+
+  private readStaffTag(userMe: UserMeResponse | false | null): void {
+    const player = userMe ? userMe.player : null;
+    const publicId = player?.publicId ?? null;
+    const pending = this.staffTagPending;
+    // A profile read while our saves are out is the stored choice then.
+    if (pending !== null && pending.publicId === publicId) {
+      this.staffTagStored = player?.showStaffTag !== false;
+    }
+    this.staffTag = {
+      publicId,
+      role: player?.staffRole ?? null,
+      show:
+        pending !== null && pending.publicId === publicId
+          ? pending.show
+          : player?.showStaffTag !== false,
+    };
+  }
+
+  // A save from here or Settings asked or settled: what the bar shows may
+  // change (staffTagShown).
+  private onStaffTagSaving = () => this.requestUpdate();
+
+  // A save confirmed here or in Settings.
+  private onStaffTagSaved = (event: Event) => {
+    const saved = (event as CustomEvent<StaffTagSaved>).detail;
+    if (saved.publicId !== this.staffTag.publicId) return;
+    // An older save of ours (or Settings') confirmed while a newer pick is
+    // still out: the button keeps showing the newer pick.
+    if (this.staffTagPending?.publicId === saved.publicId) {
+      this.staffTagStored = saved.showStaffTag;
+      this.requestUpdate();
+      return;
+    }
+    this.staffTag = { ...this.staffTag, show: saved.showStaffTag };
+  };
+
+  // The staff role the name bar deals with: none while anonymized, since
+  // the staff tag is never shown then (the bar behaves as for non-staff).
+  private staffRoleHere(): StaffRole | null {
+    return this.anonymizeActive ? null : this.staffTag.role;
+  }
+
+  // The staff tag other players see in place of the clan tag, or null.
+  private shownStaffRole(): StaffRole | null {
+    return this.staffTagShown() ? this.staffRoleHere() : null;
+  }
+
+  // Whether the bar shows the staff tag. As far as this client knows, it
+  // never shows the tag hidden when a join made now would show it.
+  // staffTag.show is the latest pick; while a save from this bar is out, a
+  // hide shows only once it is stored (the join may not wait for it), and a
+  // show shows at once. A quick hide then show never flickers.
+  private staffTagShown(): boolean {
+    if (this.staffTag.show) return true;
+    const account = this.staffTag.publicId;
+    if (account === null) return false;
+    // A show from here or Settings that may yet be, or have been, stored.
+    if (staffTagMaybeShown(account)) return true;
+    return this.staffTagPending?.publicId === account && this.staffTagStored;
+  }
+
+  // A hide from this bar is out and the tag still shows until it is stored.
+  private staffTagHiding(): boolean {
+    return (
+      this.staffRoleHere() !== null &&
+      this.staffTagPending?.show === false &&
+      this.staffTagPending.publicId === this.staffTag.publicId &&
+      this.staffTagShown()
+    );
+  }
+
+  // Staff only: show or hide the staff tag. The clan tag is left as it is,
+  // so the player stays in that clan. Shown at once; set back if the save
+  // fails (Settings' switch follows when it's confirmed).
+  private async showStaffTag(show: boolean) {
+    const account = this.staffTag.publicId;
+    if (account === null || this.staffRoleHere() === null) return;
+    // Nothing to do if this is already the pick, unless the opposite (say
+    // from Settings) is still out: that one may yet be stored.
+    const opposite = show
+      ? staffTagHidesOut(account) > 0
+      : staffTagMaybeShown(account);
+    if (this.staffTag.show === show && !opposite) return;
+    const forAccount = () => this.staffTag.publicId === account;
+    if (this.staffTagPending?.publicId !== account) {
+      this.staffTagStored = this.staffTag.show;
+    }
+    const save = ++this.staffTagSaves;
+    this.staffTagPending = { publicId: account, show };
+    const confirmedBefore = staffTagConfirmations();
+    this.staffTag = { ...this.staffTag, show };
+    const result = await saveStaffTag(
+      account,
+      show,
+      forAccount,
+      confirmedBefore,
+    );
+    // A newer pick is out: it decides the button when it settles.
+    if (save !== this.staffTagSaves) {
+      this.requestUpdate();
+      return;
+    }
+    this.staffTagPending = null;
+    if (!forAccount()) return;
+    if (result.kind === "saved") {
+      this.staffTag = { ...this.staffTag, show: result.show };
+    } else if (result.kind === "failed" || result.kind === "dropped") {
+      // Back to the stored choice as last known (dropped: Settings asked a
+      // newer save, whose answer then sets the button). A failed save's
+      // profile re-read then sets what is stored.
+      this.staffTag = { ...this.staffTag, show: this.staffTagStored };
+    }
+  }
+
+  private selectStaffTag() {
+    // From the clan tag itself, not clanDraftEdited: clicking here leaves the
+    // field first, and its change event has already committed the draft.
+    const unfinished =
+      this.clanTagAtOpen !== null &&
+      this.clanTag !== this.clanTagAtOpen &&
+      (this.clanTag === "" || !validateClanTag(this.clanTag).isValid);
+    this.clanDraftEdited = false;
+    this.clanMenuOpen = false;
+    void this.showStaffTag(true);
+    // Shown now (at once, before the save is answered): put back the clan
+    // an unfinished typed tag replaced. A valid typed tag stays.
+    if (unfinished) this.restoreClanTag();
   }
 
   // "Browse clans" has to name the tab explicitly: showPage alone opens the
   // modal on its default my-clans tab, which is not what the label promises.
   private openClanBrowser = () => {
-    this.clanMenuOpen = false;
+    this.closeClanMenu();
     window.showPage?.("page-clan");
     void customElements.whenDefined("clan-modal").then(() => {
       document
-        .querySelector<
-          HTMLElement & { open: (args: { tab: string }) => void }
-        >("clan-modal")
+        .querySelector<HTMLElement & { open: (args: { tab: string }) => void }>(
+          "clan-modal",
+        )
         ?.open({ tab: "browse" });
     });
   };
@@ -327,9 +624,64 @@ export class UsernameInput extends LitElement {
   // cohort marker records what we observed about the profile; recording an
   // opt-in the player never expressed is a different thing, and it is the
   // value account-level settings sync would later propagate.
+  private rollAnonymizedName(): string {
+    const name = generateRandomPlayerName(
+      new UserSettings().randomNameStyle(),
+      this.anonymizedName || this.baseUsername,
+    );
+    this.anonymizedName = name;
+    return name;
+  }
+
+  private handleAnonymizeSettingChange = () => {
+    const next = new UserSettings().anonymizeToggle();
+    if (next === this.anonymizeActive) return;
+    this.setAnonymizeActive(next);
+  };
+
+  private handleRandomNameStyleChange = () => {
+    if (this.anonymizeActive) {
+      this.rollAnonymizedName();
+    }
+  };
+
+  private restoreStoredUsername() {
+    const stored = this.keepsName ? localStorage.getItem(usernameKey) : null;
+    if (stored !== null && validateUsername(stored.trim()).isValid) {
+      this.baseUsername = stored;
+      this.usernameIsGenerated = this.storedNameIsGenerated();
+      return;
+    }
+    if (!validateUsername(this.baseUsername.trim()).isValid) {
+      const resolved = resolvePlayerName({
+        verifiedName: null,
+        verifiedOptIn: false,
+        storedName: null,
+        persona: this.persona,
+        generatedName: this.generatedName,
+      });
+      this.baseUsername = resolved.name;
+      this.usernameIsGenerated = resolved.source === "generated";
+    }
+  }
+
+  private setAnonymizeActive(active: boolean) {
+    this.anonymizeActive = active;
+    if (active) {
+      this.rollAnonymizedName();
+      this.verifiedActive = false;
+      void fetchCosmetics();
+      this.validateAndStore();
+    } else {
+      this.restoreStoredUsername();
+      this.applyVerifiedPreference();
+    }
+  }
+
   private applyVerifiedPreference() {
     this.verifiedActive =
-      !this.onCrazyGames &&
+      !this.onGamePortal &&
+      !this.anonymizeActive &&
       verifiedNameOptIn(
         localStorage.getItem(useVerifiedNameKey),
         localStorage.getItem(verifiedDefaultAllowedKey) === "true",
@@ -394,7 +746,7 @@ export class UsernameInput extends LitElement {
   // has a deadline attached and neither costs the player a name, so neither
   // interrupts them.
   private announceLapse() {
-    if (this.onCrazyGames) return;
+    if (this.onGamePortal) return;
     if (this.verifiedName() !== null) {
       localStorage.removeItem(lapseNoticeKey);
       return;
@@ -407,9 +759,30 @@ export class UsernameInput extends LitElement {
     // side think a notice is pending while the other thinks it is spent.
     const marker = lapseNoticeMarker(grace);
     if (localStorage.getItem(lapseNoticeKey) === marker) return;
-    const key = grace.atRisk
-      ? "username.lapse_notice_at_risk"
-      : "username.lapse_notice";
+    // A former Steam grant holder never subscribed, so "your subscription
+    // ended... resubscribe" is the sentence that convinces them the game hid
+    // one. This notice is the first thing they see after the month ends, so
+    // it carries the sign-off and marks it shown below, or the boot sequencer
+    // would say it all again next launch. An admin comp or Discord-role grant
+    // with an end date never subscribed either: it gets the same shape
+    // without naming Steam or who granted it.
+    const endedGrant = steamGrantEnded(
+      parseSteamGrantStore(localStorage.getItem(STEAM_GRANT_NOTICE_KEY)),
+      this.userMe,
+      Date.now(),
+    );
+    const afterGrant = endedGrant !== null;
+    const key = !afterGrant
+      ? grace.atRisk
+        ? "username.lapse_notice_at_risk"
+        : "username.lapse_notice"
+      : endedGrant.steam
+        ? grace.atRisk
+          ? "username.lapse_notice_after_grant_at_risk"
+          : "username.lapse_notice_after_grant"
+        : grace.atRisk
+          ? "username.lapse_notice_after_free_access_at_risk"
+          : "username.lapse_notice_after_free_access";
     const message = translateText(key, {
       name: grace.name,
       date: formatClaimDate(grace.expiresAt),
@@ -431,6 +804,17 @@ export class UsernameInput extends LitElement {
     // player dismisses it, and an unawaited promise that never settles would
     // let a second announcement through.
     localStorage.setItem(lapseNoticeKey, marker);
+    if (afterGrant && this.userMe !== null && this.userMe !== false) {
+      localStorage.setItem(
+        STEAM_GRANT_NOTICE_KEY,
+        JSON.stringify(
+          steamGrantEndedShown(
+            parseSteamGrantStore(localStorage.getItem(STEAM_GRANT_NOTICE_KEY)),
+            this.userMe.player.publicId,
+          ),
+        ),
+      );
+    }
     void showInGameAlert(message);
   }
 
@@ -440,6 +824,11 @@ export class UsernameInput extends LitElement {
     if (this.verifiedActive || this.verifiedName() !== null) {
       this.verifiedActive = !this.verifiedActive;
       localStorage.setItem(useVerifiedNameKey, String(this.verifiedActive));
+      if (this.verifiedActive && this.anonymizeActive) {
+        this.anonymizeActive = false;
+        this.restoreStoredUsername();
+        new UserSettings().setAnonymizeToggle(false);
+      }
       this.validateAndStore();
       return;
     }
@@ -478,7 +867,7 @@ export class UsernameInput extends LitElement {
       },
     );
     if (goStore) {
-      window.location.hash = "modal=store&tab=subscriptions";
+      window.location.hash = "modal=store&tab=subscriptions&from=username";
     }
   }
 
@@ -487,10 +876,20 @@ export class UsernameInput extends LitElement {
    * seam join paths read — they take the whole result rather than asking the
    * component two separate questions and risking them disagreeing.
    *
-   * `verifiedActive` already folds in eligibility and the CrazyGames exclusion
+   * `verifiedActive` already folds in eligibility and the portal exclusion
    * (see applyVerifiedPreference), so it is the opt-in the resolver wants.
    */
   public resolvedName(): ResolvedPlayerName {
+    if (this.anonymizeActive) {
+      if (!this.anonymizedName) {
+        this.rollAnonymizedName();
+      }
+      return {
+        name: this.anonymizedName,
+        verified: false,
+        source: "generated",
+      };
+    }
     return resolvePlayerName({
       verifiedName: this.verifiedName(),
       verifiedOptIn: this.verifiedActive,
@@ -498,6 +897,14 @@ export class UsernameInput extends LitElement {
       persona: this.persona,
       generatedName: this.generatedName,
     });
+  }
+
+  /** Rolls a fresh random name for the upcoming game when anonymize is active. */
+  public rerollIfAnonymized(): ResolvedPlayerName {
+    if (this.anonymizeActive) {
+      this.rollAnonymizedName();
+    }
+    return this.resolvedName();
   }
 
   public getUsername(): string {
@@ -536,7 +943,29 @@ export class UsernameInput extends LitElement {
   // dropped). The join flow awaits this so the ownership check — kicked off on
   // input — can run in parallel with the WebSocket handshake.
   public getClanCheck(): Promise<string | null> {
-    return this.clanCheck;
+    // The join sends once this settles (ClientGameRunner), and the server
+    // reads "Show staff tag" then: a save still out (a clan picked just
+    // before Play) would join with the old choice. Wait for it, briefly: a
+    // slow API never stops anyone playing. A show whose outcome is still
+    // unknown (staffTagShowUnknown) gets a fresh profile read, so the bar
+    // learns what is stored. One cap for both; with neither, nothing
+    // changes.
+    const account = this.staffTag.publicId;
+    const saving = staffTagSavesSettled();
+    const unknown = () => account !== null && staffTagShowUnknown(account);
+    if (saving === null && !unknown()) return this.clanCheck;
+    const settled = (async () => {
+      if (saving !== null) await saving;
+      // A confirmed save clears the mark: read only if it is still set.
+      if (unknown()) await broadcastFreshUserMe();
+    })().catch(() => undefined);
+    const waited = Promise.race([
+      settled,
+      new Promise<void>((resolve) =>
+        setTimeout(resolve, STAFF_TAG_JOIN_WAIT_MS),
+      ),
+    ]);
+    return Promise.all([this.clanCheck, waited]).then(([tag]) => tag);
   }
 
   // Resolves once the one-shot Steam name-seed has settled (immediately for
@@ -545,7 +974,7 @@ export class UsernameInput extends LitElement {
   // rather than the interim generated anon name. Never blocks: the underlying
   // chain always resolves, even when getUser() fails or the persona is invalid.
   public whenSeeded(): Promise<void> {
-    return this.steamSeedReady;
+    return this.seedReady;
   }
 
   private startClanCheck() {
@@ -581,11 +1010,11 @@ export class UsernameInput extends LitElement {
 
   connectedCallback() {
     super.connectedCallback();
-    document.addEventListener("pointerdown", this.handleDocumentPointerDown, {
-      capture: true,
-    });
-    for (const type of CLAN_MEMBERSHIP_EVENTS) {
-      document.addEventListener(type, this.handleClanMembershipChange);
+    this.anonymizeActive = new UserSettings().anonymizeToggle();
+    if (this.anonymizeActive) {
+      this.rollAnonymizedName();
+      this.verifiedActive = false;
+      void fetchCosmetics();
     }
     // Refresh unconditionally, before the fetch below can short-circuit.
     // disconnectedCallback clears the timer but leaves userMe set, so a
@@ -604,6 +1033,7 @@ export class UsernameInput extends LitElement {
     void getUserMe().then((me) => {
       if (this.userMe !== null) return;
       this.userMe = me;
+      this.readStaffTag(withLatestStaffTag(me));
       this.applyVerifiedPreference();
     });
     // Captured before loadStoredUsername(), which — when nothing is stored —
@@ -617,28 +1047,33 @@ export class UsernameInput extends LitElement {
     // ours to overwrite; a name the player typed never is.
     const reseedable = this.onSteam && this.storedNameIsGenerated();
     this.loadStoredUsername();
-    // On CrazyGames the account username is applied here but never persisted
-    // (see loadStoredUsername / validateAndStore), so logging out — which
-    // reloads the whole page — falls back to a fresh guest username instead of
-    // keeping the account name. addAuthListener only fires on login; CrazyGames
-    // refreshes the page on logout, so there is no logout event to handle.
-    crazyGamesSDK.getUsername().then((username) => {
-      if (username) {
-        this.baseUsername = clampUsername(username);
-        this.usernameIsGenerated = false;
-        this.validateAndStore();
-      }
-    });
-    crazyGamesSDK.addAuthListener((user) => {
-      if (user) {
-        this.baseUsername = clampUsername(user.username);
-        this.usernameIsGenerated = false;
-        this.validateAndStore();
-      }
+    // On Poki and CrazyGames the account username is applied here but never
+    // persisted (see keepsName), so logging out — which reloads the whole page
+    // — falls back to a fresh guest username instead of keeping the account
+    // name. addAuthListener only fires on login; portals refresh the page on
+    // logout, so there is no logout event to handle.
+    const nameBeforePortalRequest = this.baseUsername;
+    const portalSeed = gamePortal
+      .getUsername()
+      .then((username) => {
+        // Even restoring the original text is a player choice.
+        if (
+          this.baseUsername === nameBeforePortalRequest &&
+          this.usernameIsGenerated
+        ) {
+          this.applyPortalUsername(username);
+        }
+      })
+      .catch(() => {
+        // Swallow: keep the name in hand so the player can always play.
+      });
+    if (this.onGamePortal && this.keepsName) this.seedReady = portalSeed;
+    void gamePortal.addAuthListener((user) => {
+      if (user) this.applyPortalUsername(user.username);
     });
     // Seed the in-game name from the Steam persona whenever the name in hand
-    // is one we generated. Unlike CrazyGames, Steam persists normally (see
-    // validateAndStore's onCrazyGames guard), and there's no logout event to
+    // is one we generated. Unlike the portals, Steam persists normally (see
+    // validateAndStore's onGamePortal guard), and there's no logout event to
     // handle since the Steam identity is fixed for the session.
     if (reseedable) {
       // The anon name loadStoredUsername() just generated. Only overwrite it if
@@ -648,7 +1083,7 @@ export class UsernameInput extends LitElement {
       // Store the seeding promise so the join path can await it (see
       // whenSeeded). The chain never rejects — on any failure we keep the
       // generated name — so awaiting it can only delay, never block, a join.
-      this.steamSeedReady = steamSDK
+      this.seedReady = steamSDK
         .getUser()
         .then((user) => {
           // Both halves matter. The text check catches the player typing
@@ -673,6 +1108,7 @@ export class UsernameInput extends LitElement {
           // Still ours if nothing of the persona survived, so a later launch
           // (or a renamed Steam account) gets another go at it.
           this.usernameIsGenerated = seeded.source === "generated";
+          this.persistBaseUsernameWhileAnonymized();
           this.validateAndStore();
         })
         .catch(() => {
@@ -682,16 +1118,6 @@ export class UsernameInput extends LitElement {
   }
 
   disconnectedCallback() {
-    document.removeEventListener(
-      "pointerdown",
-      this.handleDocumentPointerDown,
-      {
-        capture: true,
-      },
-    );
-    for (const type of CLAN_MEMBERSHIP_EVENTS) {
-      document.removeEventListener(type, this.handleClanMembershipChange);
-    }
     this.clanMenuOpen = false;
     if (this.claimGraceTimer !== null) {
       clearTimeout(this.claimGraceTimer);
@@ -717,14 +1143,55 @@ export class UsernameInput extends LitElement {
     }
   }
 
+  // Where the name is kept (VIVERSE), the account name stands in for a name we
+  // generated but never for one the player typed, and stays ours to replace,
+  // so another account signing in on this browser gets its own name. Without
+  // an account name (signed out, or the wrapper didn't answer), an earlier
+  // account's name goes back to a guest name rather than passing to whoever
+  // plays next.
+  private applyPortalUsername(username: string | null) {
+    if (this.keepsName && !this.usernameIsGenerated) return;
+    if (username) {
+      this.baseUsername = clampUsername(username);
+    } else if (
+      this.onGamePortal &&
+      this.keepsName &&
+      !looksGenerated(this.baseUsername)
+    ) {
+      this.baseUsername = this.generatedName;
+    } else {
+      return;
+    }
+    this.usernameIsGenerated = this.keepsName;
+    this.persistBaseUsernameWhileAnonymized();
+    this.validateAndStore();
+  }
+
+  private persistBaseUsernameWhileAnonymized() {
+    if (
+      !this.anonymizeActive ||
+      !this.keepsName ||
+      !validateUsername(this.baseUsername.trim()).isValid
+    ) {
+      return;
+    }
+    localStorage.setItem(usernameKey, this.baseUsername.trim());
+    localStorage.setItem(
+      usernameIsGeneratedKey,
+      String(this.usernameIsGenerated),
+    );
+  }
+
   private loadStoredUsername() {
-    // On CrazyGames the username is never persisted, so ignore any stored value
+    // Where the username isn't kept (see keepsName), ignore any stored value
     // and start from a fresh guest name; the account name (if signed in) is
     // applied afterwards in connectedCallback.
-    const storedUsername = this.onCrazyGames
-      ? null
-      : localStorage.getItem(usernameKey);
-    if (storedUsername) {
+    const storedUsername = this.keepsName
+      ? localStorage.getItem(usernameKey)
+      : null;
+    // Clans aren't supported on portals, so only the web restores a tag.
+    const restoresClan = storedUsername !== null && !this.onGamePortal;
+    if (restoresClan) {
       this.clanTag = localStorage.getItem(clanTagKey) ?? "";
     }
     // No persona yet — it arrives asynchronously and reseeds in
@@ -741,7 +1208,7 @@ export class UsernameInput extends LitElement {
       ? this.storedNameIsGenerated()
       : resolved.source === "generated";
     this.validateAndStore();
-    if (storedUsername) this.startClanCheck();
+    if (restoresClan) this.startClanCheck();
   }
 
   // Whether the name already in localStorage is one we generated.
@@ -770,23 +1237,29 @@ export class UsernameInput extends LitElement {
            (mid-edit on a free-form name), while the reminder is a 30-day
            countdown the player cannot recover once it lapses. Hiding the
            second behind the first put the time-critical one last. -->
-      ${this.validationError || this.clanTagOwnershipError || this.claimGrace
-        ? html`<div
-            class="absolute top-full left-0 z-50 w-full mt-1 flex flex-col gap-1"
-          >
-            ${this.validationError
-              ? html`<div
-                  id="username-validation-error"
-                  class="w-full px-3 py-2 text-sm font-medium border border-red-500/50 rounded-lg bg-red-900/90 text-red-200 backdrop-blur-md shadow-lg"
-                >
-                  ${this.validationError}
-                </div>`
-              : this.clanTagOwnershipError
-                ? this.renderClanTagOwnershipError()
-                : null}
-            ${this.renderClaimGrace()}
-          </div>`
-        : null}
+      ${
+        this.validationError ||
+        this.clanTagOwnershipError ||
+        this.claimGraceVisible()
+          ? html`<div
+              class="absolute top-full left-0 z-50 w-full sm:w-auto sm:max-w-[calc((100%-1rem)*2/3)] lg:group-has-[.streaming-live]/strip:max-w-full mt-1 flex flex-col gap-1 items-start"
+            >
+              ${
+                this.validationError
+                  ? html`<div
+                      id="username-validation-error"
+                      class="w-full sm:w-auto px-3 py-2 text-sm font-medium border border-red-500/50 rounded-lg bg-red-900/90 text-red-200 backdrop-blur-md shadow-lg"
+                    >
+                      ${this.validationError}
+                    </div>`
+                  : this.clanTagOwnershipError
+                    ? this.renderClanTagOwnershipError()
+                    : null
+              }
+              ${this.renderClaimGrace()}
+            </div>`
+          : null
+      }
     `;
   }
 
@@ -799,17 +1272,42 @@ export class UsernameInput extends LitElement {
   // stacks under any validation error rather than replacing it — a player
   // mid-edit on an invalid name is exactly who still needs to know their
   // reserved name is expiring. Positioning lives on the shared wrapper.
+  private claimGraceVisible(): boolean {
+    const grace = this.claimGrace;
+    return (
+      grace !== null &&
+      claimGraceCloseMarker(grace) !== this.claimGraceDismissed
+    );
+  }
+
   private renderClaimGrace() {
     const grace = this.claimGrace;
-    if (grace === null) return null;
+    if (grace === null || !this.claimGraceVisible()) return null;
     return html`<div
       id="username-claim-grace"
-      class="w-full px-3 py-2 text-sm font-medium border border-amber-500/40 rounded-lg bg-amber-950/90 text-amber-200 backdrop-blur-md shadow-lg"
+      class="flex items-start gap-2 w-full sm:w-auto px-3 py-2 text-sm font-medium border border-amber-500/40 rounded-lg bg-amber-950/90 text-amber-200 backdrop-blur-md shadow-lg"
     >
-      ${translateText(
-        grace.atRisk ? "username.claim_at_risk" : "username.claim_reserved",
-        { name: grace.name, date: formatClaimDate(grace.expiresAt) },
-      )}
+      <span class="flex-1">
+        ${translateText(
+          grace.atRisk ? "username.claim_at_risk" : "username.claim_reserved",
+          { name: grace.name, date: formatClaimDate(grace.expiresAt) },
+        )}
+      </span>
+      <button
+        type="button"
+        id="username-claim-grace-close"
+        class="shrink-0 px-1 leading-none text-amber-200/70 hover:text-amber-100 cursor-pointer"
+        aria-label=${translateText("common.close")}
+        @click=${() => {
+          const marker = claimGraceCloseMarker(grace);
+          this.claimGraceDismissed = marker;
+          if (grace.atRisk) {
+            localStorage.setItem(claimGraceDismissedKey, marker);
+          }
+        }}
+      >
+        ✕
+      </button>
     </div>`;
   }
 
@@ -818,55 +1316,71 @@ export class UsernameInput extends LitElement {
   private renderClanControl() {
     const tag = this.clanTag;
     const invalid = this.clanTagOwnershipError !== "";
+    // What other players see: the staff tag, in place of the clan tag, unless
+    // the player is anonymized (the staff tag is never shown then).
+    const staff = this.anonymizeActive ? null : this.shownStaffRole();
     return html`
       <!-- Escape is bound here, not on the menu: the trigger keeps focus and
            is the menu's sibling, so a menu-level handler never sees it. -->
       <div
-        class="no-crazygames relative shrink-0 h-full max-h-[44px]"
+        class="no-game-portal relative shrink-0 h-full max-h-[44px]"
         @keydown=${this.handleClanMenuKeydown}
       >
         <button
           type="button"
           id="clan-tag-button"
-          class="flex h-full w-[7.25rem] items-center justify-between gap-0.5 rounded-lg bg-transparent px-1.5 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-malibu-blue/60 ${invalid
-            ? "ring-2 ring-red-400/70"
-            : this.clanMenuOpen
-              ? "bg-white/10"
-              : "hover:bg-white/5"}"
+          class="flex h-full w-[7.25rem] items-center justify-between gap-0.5 rounded-lg bg-transparent px-1.5 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-malibu-blue/60 ${
+            invalid
+              ? "ring-2 ring-red-400/70"
+              : this.clanMenuOpen
+                ? "bg-white/10"
+                : "hover:bg-white/5"
+          }"
           aria-haspopup="dialog"
           aria-expanded=${this.clanMenuOpen ? "true" : "false"}
-          aria-busy=${this.clanCheckPending ? "true" : "false"}
+          aria-busy=${
+            this.clanCheckPending || this.staffTagHiding() ? "true" : "false"
+          }
           aria-invalid=${invalid ? "true" : "false"}
           aria-label=${translateText("username.clan_label")}
           title=${translateText("username.clan_label")}
           @click=${this.toggleClanMenu}
         >
-          <span
-            class="min-w-0 flex-1 truncate text-base font-semibold uppercase text-left ${tag
-              ? "text-white"
-              : "text-white/45"}"
-            >${tag || translateText("username.tag")}</span
-          >
-          ${this.clanCheckPending
-            ? html`<span
-                class="w-3 h-3 shrink-0 border-2 border-white/30 border-t-white/80 rounded-full animate-spin"
-                aria-hidden="true"
-              ></span>`
-            : html`<svg
-                viewBox="0 0 20 20"
-                fill="currentColor"
-                class="w-3 h-3 shrink-0 text-white/45"
-                aria-hidden="true"
-              >
-                <path
-                  d="M5.5 7.5 10 12l4.5-4.5"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  fill="none"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                ></path>
-              </svg>`}
+          ${
+            staff
+              ? html`<span
+                  class="flex min-w-0 flex-1 overflow-hidden whitespace-nowrap"
+                  >${staffTagTemplate(staff, true, "text-xs")}</span
+                >`
+              : html`<span
+                  class="min-w-0 flex-1 truncate text-base font-semibold uppercase text-left ${
+                    tag ? "text-white" : "text-white/45"
+                  }"
+                  >${tag || translateText("username.tag")}</span
+                >`
+          }
+          ${
+            this.clanCheckPending || this.staffTagHiding()
+              ? html`<span
+                  class="w-3 h-3 shrink-0 border-2 border-white/30 border-t-white/80 rounded-full animate-spin"
+                  aria-hidden="true"
+                ></span>`
+              : html`<svg
+                  viewBox="0 0 20 20"
+                  fill="currentColor"
+                  class="w-3 h-3 shrink-0 text-white/45"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="M5.5 7.5 10 12l4.5-4.5"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    fill="none"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  ></path>
+                </svg>`
+          }
         </button>
         ${this.clanMenuOpen ? this.renderClanMenu() : null}
       </div>
@@ -875,7 +1389,8 @@ export class UsernameInput extends LitElement {
 
   private renderClanMenu() {
     const clans = this.myClans();
-    const active = this.clanTag.toUpperCase();
+    // With the staff tag shown, no clan entry is the one other players see.
+    const active = this.shownStaffRole() ? "" : this.clanTag.toUpperCase();
     return html`
       <div
         id="clan-tag-menu"
@@ -883,56 +1398,62 @@ export class UsernameInput extends LitElement {
         aria-labelledby="clan-tag-button"
         class="absolute left-0 top-full z-50 mt-1.5 w-[17rem] max-w-[80vw] rounded-xl border border-white/15 bg-surface/95 p-1.5 shadow-xl backdrop-blur-md"
       >
-        ${clans.length > 0
-          ? html`
-              <div
-                class="px-2 pt-1 pb-1.5 text-[11px] font-bold uppercase tracking-wider text-white/40"
-              >
-                ${translateText("username.clan_your_clans")}
-              </div>
-              <div class="max-h-56 overflow-y-auto">
-                ${clans.map(
-                  (clan) => html`
-                    <button
-                      type="button"
-                      class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors cursor-pointer ${clan.tag.toUpperCase() ===
-                      active
-                        ? "bg-malibu-blue/25"
-                        : "hover:bg-white/10"}"
-                      @click=${() => this.selectClan(clan.tag)}
-                    >
-                      <span
-                        class="shrink-0 rounded bg-white/10 px-1.5 py-0.5 text-sm font-bold uppercase tracking-wider text-white"
-                        >${clan.tag}</span
+        ${this.renderStaffTagOption()}
+        ${
+          clans.length > 0
+            ? html`
+                <div
+                  class="px-2 pt-1 pb-1.5 text-[11px] font-bold uppercase tracking-wider text-white/40"
+                >
+                  ${translateText("username.clan_your_clans")}
+                </div>
+                <div class="max-h-56 overflow-y-auto">
+                  ${clans.map(
+                    (clan) => html`
+                      <button
+                        type="button"
+                        class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors cursor-pointer ${
+                          clan.tag.toUpperCase() === active
+                            ? "bg-malibu-blue/25"
+                            : "hover:bg-white/10"
+                        }"
+                        @click=${() => this.selectClan(clan.tag)}
                       >
-                      <span
-                        class="min-w-0 flex-1 truncate text-sm text-white/80"
-                        >${clan.name}</span
-                      >
-                      ${clan.tag.toUpperCase() === active
-                        ? html`<svg
-                            viewBox="0 0 24 24"
-                            class="w-4 h-4 shrink-0 text-malibu-blue"
-                            aria-hidden="true"
-                          >
-                            <path
-                              d="M5 12.5l4.5 4.5L19 7"
-                              stroke="currentColor"
-                              stroke-width="2.5"
-                              fill="none"
-                              stroke-linecap="round"
-                              stroke-linejoin="round"
-                            ></path>
-                          </svg>`
-                        : null}
-                    </button>
-                  `,
-                )}
-              </div>
-            `
-          : html`<div class="px-2 pt-1.5 pb-1 text-sm text-white/50">
-              ${translateText("username.clan_none_joined")}
-            </div>`}
+                        <span
+                          class="shrink-0 rounded bg-white/10 px-1.5 py-0.5 text-sm font-bold uppercase tracking-wider text-white"
+                          >${clan.tag}</span
+                        >
+                        <span
+                          class="min-w-0 flex-1 truncate text-sm text-white/80"
+                          >${clan.name}</span
+                        >
+                        ${
+                          clan.tag.toUpperCase() === active
+                            ? html`<svg
+                                viewBox="0 0 24 24"
+                                class="w-4 h-4 shrink-0 text-malibu-blue"
+                                aria-hidden="true"
+                              >
+                                <path
+                                  d="M5 12.5l4.5 4.5L19 7"
+                                  stroke="currentColor"
+                                  stroke-width="2.5"
+                                  fill="none"
+                                  stroke-linecap="round"
+                                  stroke-linejoin="round"
+                                ></path>
+                              </svg>`
+                            : null
+                        }
+                      </button>
+                    `,
+                  )}
+                </div>
+              `
+            : html`<div class="px-2 pt-1.5 pb-1 text-sm text-white/50">
+                ${translateText("username.clan_none_joined")}
+              </div>`
+        }
         <div class="mt-1.5 border-t border-white/10 pt-1.5">
           <label
             class="block px-2 pb-1 text-[11px] font-bold uppercase tracking-wider text-white/40"
@@ -944,6 +1465,7 @@ export class UsernameInput extends LitElement {
             type="text"
             .value=${this.clanDraft}
             @input=${this.handleClanTagChange}
+            @change=${() => this.commitClanDraft()}
             placeholder=${translateText("username.tag")}
             minlength="${MIN_CLAN_TAG_LENGTH}"
             maxlength="${MAX_CLAN_TAG_LENGTH}"
@@ -953,15 +1475,20 @@ export class UsernameInput extends LitElement {
         <div
           class="mt-1.5 flex items-center gap-2 border-t border-white/10 pt-1.5"
         >
-          ${this.clanTag
-            ? html`<button
-                type="button"
-                class="rounded-lg px-2 py-1 text-sm text-white/60 hover:bg-white/10 hover:text-white transition-colors cursor-pointer"
-                @click=${() => this.selectClan(null)}
-              >
-                ${translateText("username.clan_clear")}
-              </button>`
-            : null}
+          ${
+            // Staff with no clan still need it to hide the staff tag (or to
+            // retry after a failed hide).
+            this.clanTag || this.shownStaffRole() !== null
+              ? html`<button
+                  type="button"
+                  id="clan-tag-clear"
+                  class="rounded-lg px-2 py-1 text-sm text-white/60 hover:bg-white/10 hover:text-white transition-colors cursor-pointer"
+                  @click=${() => this.selectClan(null)}
+                >
+                  ${translateText("username.clan_clear")}
+                </button>`
+              : null
+          }
           <button
             type="button"
             class="ml-auto rounded-lg px-2 py-1 text-sm text-malibu-blue hover:bg-malibu-blue/15 transition-colors cursor-pointer"
@@ -974,20 +1501,72 @@ export class UsernameInput extends LitElement {
     `;
   }
 
-  // Name field. Verified play swaps the free-text input for a badge-led chip so
-  // the state reads as "this is my account name", not "the input broke".
+  // Staff only: their staff tag, above their clans. Picking it shows it in
+  // place of the clan tag; the clan tag stays stored.
+  private renderStaffTagOption() {
+    const role = this.staffRoleHere();
+    if (role === null) return null;
+    const selected = this.staffTagShown();
+    return html`
+      <div
+        class="px-2 pt-1 pb-1.5 text-[11px] font-bold uppercase tracking-wider text-white/40"
+      >
+        ${translateText("username.clan_staff_tag")}
+      </div>
+      <button
+        type="button"
+        id="clan-tag-staff-option"
+        aria-pressed=${selected ? "true" : "false"}
+        class="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors cursor-pointer ${
+          selected ? "bg-malibu-blue/25" : "hover:bg-white/10"
+        }"
+        @click=${() => this.selectStaffTag()}
+      >
+        <span class="min-w-0 flex-1">${staffTagTemplate(role, true)}</span>
+        ${selected ? this.renderCheck() : null}
+      </button>
+      <div class="mt-1.5 border-t border-white/10 pt-1.5"></div>
+    `;
+  }
+
+  private renderCheck() {
+    return html`<svg
+      viewBox="0 0 24 24"
+      class="w-4 h-4 shrink-0 text-malibu-blue"
+      aria-hidden="true"
+    >
+      <path
+        d="M5 12.5l4.5 4.5L19 7"
+        stroke="currentColor"
+        stroke-width="2.5"
+        fill="none"
+        stroke-linecap="round"
+        stroke-linejoin="round"
+      ></path>
+    </svg>`;
+  }
+
+  // Name field. Verified and anonymized play swap the free-text input for a
+  // non-editable chip so stray keystrokes never clobber the saved custom name.
   private renderNameControl() {
     return html`
-      ${this.verifiedActive
-        ? this.renderVerifiedChip()
-        : this.renderNameInput()}
+      ${
+        this.verifiedActive
+          ? this.renderVerifiedChip()
+          : this.anonymizeActive
+            ? this.renderAnonymizedChip()
+            : this.renderNameInput()
+      }
+      ${this.renderRandomNameButton()}
       <!-- The buttons differ in width, so this resizes the name field — which
            is transparent and left-aligned, so only its invisible right edge
            moves. -->
-      <div class="no-crazygames shrink-0 h-full max-h-[44px]">
-        ${this.verifiedActive
-          ? this.renderUseCustomButton()
-          : this.renderUseVerifiedButton()}
+      <div class="no-game-portal shrink-0 h-full max-h-[44px]">
+        ${
+          this.verifiedActive
+            ? this.renderUseCustomButton()
+            : this.renderUseVerifiedButton()
+        }
       </div>
     `;
   }
@@ -1004,6 +1583,26 @@ export class UsernameInput extends LitElement {
           >${this.verifiedName() ?? ""}</span
         >
         ${verifiedBadge("w-5 h-5 sm:w-6 sm:h-6", "text-aquarius")}
+      </div>
+    `;
+  }
+
+  private renderAnonymizedChip() {
+    return html`
+      <div
+        id="anonymized-name-chip"
+        class="flex items-center gap-1.5 cursor-default select-none ${NAME_BOX}"
+        title=${translateText("username.random_name")}
+      >
+        <span class="min-w-0 truncate text-white/65 ${NAME_TEXT}"
+          >${this.anonymizedName}</span
+        >
+        <span
+          class="w-5 h-5 sm:w-6 sm:h-6 shrink-0 text-aquarius"
+          aria-hidden="true"
+        >
+          ${unsafeSVG(maskIcon)}
+        </span>
       </div>
     `;
   }
@@ -1051,6 +1650,32 @@ export class UsernameInput extends LitElement {
     `;
   }
 
+  private renderRandomNameButton() {
+    return html`
+      <button
+        type="button"
+        id="random-name-toggle"
+        class="shrink-0 h-full max-h-[44px] px-1.5 flex items-center justify-center rounded-lg border transition-colors focus-visible:outline-2 focus-visible:outline-malibu-blue cursor-pointer ${
+          this.anonymizeActive
+            ? "border-malibu-blue/50 bg-malibu-blue/15 text-aquarius hover:border-malibu-blue/80 hover:bg-malibu-blue/25"
+            : "border-white/15 bg-black/25 text-white/70 hover:border-white/25 hover:bg-black/40 hover:text-white"
+        }"
+        aria-pressed=${this.anonymizeActive ? "true" : "false"}
+        title=${translateText("username.random_name")}
+        aria-label=${translateText("username.random_name_label")}
+        @click=${this.handleRandomNameToggle}
+      >
+        <span class="w-6 h-6" aria-hidden="true"> ${unsafeSVG(maskIcon)} </span>
+      </button>
+    `;
+  }
+
+  private handleRandomNameToggle() {
+    const next = !this.anonymizeActive;
+    this.setAnonymizeActive(next);
+    new UserSettings().setAnonymizeToggle(next);
+  }
+
   private renderUseVerifiedButton() {
     const eligible = this.verifiedName() !== null;
     const held = accountNameHeld(this.userMe);
@@ -1064,9 +1689,12 @@ export class UsernameInput extends LitElement {
     return html`
       <button
         type="button"
-        class="group flex h-full w-full items-center justify-center gap-1.5 rounded-lg border px-2 transition-colors cursor-pointer select-none ${eligible
-          ? "border-malibu-blue/50 bg-malibu-blue/10 hover:border-malibu-blue/80 hover:bg-malibu-blue/20"
-          : "border-white/10 bg-black/20 hover:border-white/25 hover:bg-black/35"}"
+        id="verified-name-toggle"
+        class="group flex h-full w-full items-center justify-center gap-1.5 rounded-lg border px-2 transition-colors cursor-pointer select-none ${
+          eligible
+            ? "border-malibu-blue/50 bg-malibu-blue/10 hover:border-malibu-blue/80 hover:bg-malibu-blue/20"
+            : "border-white/10 bg-black/20 hover:border-white/25 hover:bg-black/35"
+        }"
         title=${hint}
         aria-pressed="false"
         @click=${this.handleVerifiedToggle}
@@ -1079,9 +1707,9 @@ export class UsernameInput extends LitElement {
           null,
         )}
         <span
-          class="hidden sm:inline text-sm font-medium whitespace-nowrap transition-colors ${eligible
-            ? "text-white"
-            : "text-white/60 group-hover:text-white/90"}"
+          class="hidden sm:inline text-sm font-medium whitespace-nowrap transition-colors ${
+            eligible ? "text-white" : "text-white/60 group-hover:text-white/90"
+          }"
           >${translateText("username.verified_use")}</span
         >
       </button>
@@ -1116,9 +1744,9 @@ export class UsernameInput extends LitElement {
     window.showPage?.("page-clan");
     void customElements.whenDefined("clan-modal").then(() => {
       document
-        .querySelector<
-          HTMLElement & { open: (args: { tag: string }) => void }
-        >("clan-modal")
+        .querySelector<HTMLElement & { open: (args: { tag: string }) => void }>(
+          "clan-modal",
+        )
         ?.open({ tag });
     });
   }
@@ -1146,6 +1774,7 @@ export class UsernameInput extends LitElement {
     }
     this.clanTag = val;
     this.clanDraft = val;
+    this.clanDraftEdited = true;
     this.validateAndStore();
     this.startClanCheck();
   }
@@ -1187,13 +1816,13 @@ export class UsernameInput extends LitElement {
       return;
     }
 
-    // Playing under the verified account name: it's server-issued, so skip
-    // free-form validation and leave the stored free-form name untouched for
-    // when the toggle turns off.
-    if (this.verifiedActive) {
+    // Playing under the verified account name or per-game anonymize mode:
+    // skip free-form validation and leave the stored free-form name untouched
+    // for when the toggle turns off.
+    if (this.verifiedActive || this.anonymizeActive) {
       this._isValid = true;
       this.validationError = "";
-      if (!this.onCrazyGames) {
+      if (!this.onGamePortal) {
         localStorage.setItem(clanTagKey, this.getClanTag() ?? "");
       }
       this.emitValidity();
@@ -1203,9 +1832,10 @@ export class UsernameInput extends LitElement {
     const result = validateUsername(trimmedBase);
     this._isValid = result.isValid;
     if (result.isValid) {
-      // Never persist on CrazyGames: keeping localStorage empty means a logout
-      // (page reload) restores a guest username instead of the account name.
-      if (!this.onCrazyGames) {
+      // Not on Poki or CrazyGames (see keepsName): keeping localStorage empty
+      // means a logout (page reload) restores a guest username instead of the
+      // account name.
+      if (this.keepsName) {
         localStorage.setItem(usernameKey, trimmedBase);
         // Written with the name, never separately: a stale flag would either
         // strand a player on a generated name or overwrite one they chose.
@@ -1213,6 +1843,8 @@ export class UsernameInput extends LitElement {
           usernameIsGeneratedKey,
           String(this.usernameIsGenerated),
         );
+      }
+      if (!this.onGamePortal) {
         localStorage.setItem(clanTagKey, this.getClanTag() ?? "");
       }
       this.validationError = "";

@@ -6,11 +6,14 @@ import {
   desktopLinkGate,
   desktopUpdate,
   isDesktopShell,
+  isIosAppShell,
+  isSteamShell,
   multiplayerAllowedForSession,
   publishDesktopUpdateState,
   type DesktopSessionState,
   type DesktopUpdateState,
 } from "../DesktopShell";
+import { all, on, whileConnected } from "../Lifecycle";
 import {
   attemptInFlight,
   backendUnreachableConfirmed,
@@ -28,6 +31,17 @@ const WIGGLE_CLASS = "animate-bounce";
 // shares it: with no bar to press there, a refused multiplayer click is the
 // retry (GameModeSelector.reportMultiplayerRefusal), throttled by
 // manualRetryAvailable() on this same cooldown and the same clock.
+
+/**
+ * The text for a release that needs a newer shell: the player updates from
+ * wherever this shell came from. Steam first, then iOS (whose app may define
+ * the shell global too); any other shell is the Android app.
+ */
+export function blockedUpdateKey(): string {
+  if (isSteamShell()) return "desktop_update.blocked";
+  if (isIosAppShell()) return "desktop_update.blocked_app_store";
+  return "desktop_update.blocked_play_store";
+}
 
 /**
  * Which state the single bottom slot shows, in one fixed order rather than a
@@ -199,6 +213,51 @@ export class DesktopStatusBar extends LitElement {
   private readonly barRef: Ref<HTMLElement> = createRef();
   private wiggleTimer: number | undefined;
 
+  constructor() {
+    super();
+    whileConnected(this, () =>
+      all(
+        on(document, "desktop-session-state", this.onSessionState),
+        on(document, "join-lobby", this.onJoinLobby),
+        on(document, "leave-lobby", this.onLeaveLobby),
+        ...(isDesktopShell()
+          ? [
+              on(document, "backend-reachability", this.onBackendReachability),
+              on(document, "server-list-attempt", this.onAttempt),
+            ]
+          : []),
+      ),
+    );
+  }
+
+  // Publishes the bar's height as --status-bar-height on <html>, for an open
+  // page to keep clear (the content area in index.html): it fills the screen on
+  // short windows, and the fixed bar would cover its last rows and buttons.
+  private sizedBar: HTMLElement | undefined;
+  private readonly barSize =
+    typeof ResizeObserver === "undefined"
+      ? null
+      : new ResizeObserver(() => this.publishHeight());
+
+  private publishHeight(): void {
+    const px = this.sizedBar?.offsetHeight ?? 0;
+    const { style } = document.documentElement;
+    if (px > 0) style.setProperty("--status-bar-height", `${px}px`);
+    else style.removeProperty("--status-bar-height");
+  }
+
+  private trackBar(bar: HTMLElement | undefined): void {
+    if (bar === this.sizedBar) return;
+    this.sizedBar = bar;
+    this.barSize?.disconnect();
+    if (bar !== undefined) this.barSize?.observe(bar);
+    this.publishHeight();
+  }
+
+  protected updated(): void {
+    this.trackBar(this.barRef.value);
+  }
+
   connectedCallback(): void {
     super.connectedCallback();
     const bridge = desktopUpdate();
@@ -217,10 +276,7 @@ export class DesktopStatusBar extends LitElement {
 
     // Seed from the current value: Auth publishes its first transition during
     // startup, quite possibly before this element upgrades.
-    if (isDesktopShell()) this.sessionState = getDesktopSessionState();
-    document.addEventListener("desktop-session-state", this.onSessionState);
-    document.addEventListener("join-lobby", this.onJoinLobby);
-    document.addEventListener("leave-lobby", this.onLeaveLobby);
+    if (isSteamShell()) this.sessionState = getDesktopSessionState();
 
     // Reachability is subscribed ONLY on desktop, unlike the entry-point
     // components that gate on it. The heartbeat runs on the web too and
@@ -232,26 +288,14 @@ export class DesktopStatusBar extends LitElement {
     if (isDesktopShell()) {
       this.backendOutage = backendUnreachableConfirmed();
       this.attempting = attemptInFlight();
-      document.addEventListener(
-        "backend-reachability",
-        this.onBackendReachability,
-      );
-      document.addEventListener("server-list-attempt", this.onAttempt);
     }
   }
 
   disconnectedCallback(): void {
     super.disconnectedCallback();
+    this.trackBar(undefined);
     this.unsubscribe?.();
     this.unsubscribe = null;
-    document.removeEventListener("desktop-session-state", this.onSessionState);
-    document.removeEventListener("join-lobby", this.onJoinLobby);
-    document.removeEventListener("leave-lobby", this.onLeaveLobby);
-    document.removeEventListener(
-      "backend-reachability",
-      this.onBackendReachability,
-    );
-    document.removeEventListener("server-list-attempt", this.onAttempt);
     window.clearTimeout(this.wiggleTimer);
     window.clearTimeout(this.cooldownTimer);
   }
@@ -304,16 +348,18 @@ export class DesktopStatusBar extends LitElement {
             </div>
             ${this.slotAction(source)}
           </div>
-          ${source === "update" && update?.status === "downloading"
-            ? html`<div
-                class="mt-1 h-1.5 w-full rounded-full bg-white/15 overflow-hidden"
-              >
-                <div
-                  class="h-full bg-malibu-blue transition-[width] duration-200"
-                  style="width: ${this.percent()}%"
-                ></div>
-              </div>`
-            : nothing}
+          ${
+            source === "update" && update?.status === "downloading"
+              ? html`<div
+                  class="mt-1 h-1.5 w-full rounded-full bg-white/15 overflow-hidden"
+                >
+                  <div
+                    class="h-full bg-malibu-blue transition-[width] duration-200"
+                    style="width: ${this.percent()}%"
+                  ></div>
+                </div>`
+              : nothing
+          }
         </div>
       </div>
     `;
@@ -368,14 +414,16 @@ export class DesktopStatusBar extends LitElement {
              disabled:opacity-50 disabled:cursor-not-allowed
              disabled:hover:bg-malibu-blue"
       ?disabled=${disabled}
-      title=${this.attempting
-        ? translateText("desktop_status.retrying")
-        : nothing}
+      title=${
+        this.attempting ? translateText("desktop_status.retrying") : nothing
+      }
       @click=${() => this.onRetryClick()}
     >
-      ${this.attempting
-        ? translateText("desktop_status.retrying")
-        : translateText("desktop_status.retry")}
+      ${
+        this.attempting
+          ? translateText("desktop_status.retrying")
+          : translateText("desktop_status.retry")
+      }
     </button>`;
   }
 
@@ -401,7 +449,7 @@ export class DesktopStatusBar extends LitElement {
     retryServerList().catch((err: unknown) => {
       // retryServerList never rejects; belt and braces, so a change there
       // cannot surface as an unhandled rejection from a click handler.
-      console.error("desktop-status-bar: server list retry failed", err);
+      console.warn("desktop-status-bar: server list retry failed", err);
     });
   }
 
@@ -416,7 +464,7 @@ export class DesktopStatusBar extends LitElement {
       case "failed":
         return translateText("desktop_update.failed");
       case "blocked":
-        return translateText("desktop_update.blocked");
+        return translateText(blockedUpdateKey());
       default:
         return "";
     }
@@ -516,7 +564,7 @@ export class DesktopStatusBar extends LitElement {
         this.sessionAtRetry = s;
         // Main.ts owns the retry, because a successful sign-in also has to
         // refresh userMe, the nav account button and the cached profile --
-        // all of which already live there. See its crazyGamesSDK listener.
+        // all of which already live there. See its gamePortal auth listener.
         document.dispatchEvent(new CustomEvent("desktop-session-retry"));
       }}
     >

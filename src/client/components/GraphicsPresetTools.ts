@@ -1,11 +1,11 @@
 import { html, LitElement, nothing } from "lit";
 import { customElement, state } from "lit/decorators.js";
-import { UserSettings } from "../../core/game/UserSettings";
 import {
   migrateLegacyGraphicsSettings,
   parseGraphicsOverridesJson,
 } from "../GraphicsPresets";
-import { translateText } from "../Utils";
+import { UserSettings } from "../UserSettings";
+import { copyToClipboard, translateText } from "../Utils";
 
 /**
  * Save / copy / import for the whole graphics configuration.
@@ -25,9 +25,10 @@ export class GraphicsPresetTools extends LitElement {
   @state() private presetName = "";
   @state() private importText = "";
   @state() private importError = false;
-  @state() private copiedJson = false;
+  @state() private copyStatus: "idle" | "copied" | "failed" = "idle";
 
   private copyResetTimer: ReturnType<typeof setTimeout> | undefined;
+  private copyAttempt = 0;
 
   createRenderRoot() {
     return this;
@@ -61,14 +62,18 @@ export class GraphicsPresetTools extends LitElement {
 
   private async onCopyJson() {
     const json = JSON.stringify(this.userSettings.graphicsOverrides(), null, 2);
+    const attempt = ++this.copyAttempt;
+    let copied = true;
     try {
-      await navigator.clipboard.writeText(json);
+      await copyToClipboard(json);
     } catch {
-      return; // clipboard unavailable (permissions / insecure context)
+      copied = false;
     }
-    this.copiedJson = true;
+    // A slower earlier click must not overwrite a later click's result.
+    if (attempt !== this.copyAttempt) return;
+    this.copyStatus = copied ? "copied" : "failed";
     clearTimeout(this.copyResetTimer);
-    this.copyResetTimer = setTimeout(() => (this.copiedJson = false), 1500);
+    this.copyResetTimer = setTimeout(() => (this.copyStatus = "idle"), 1500);
   }
 
   private onImportTextInput(event: Event) {
@@ -142,8 +147,18 @@ export class GraphicsPresetTools extends LitElement {
             ${translateText("graphics_setting.copy_json_desc")}
           </div>
         </div>
-        <div class="text-white/50 text-sm shrink-0">
-          ${this.copiedJson ? translateText("common.copied") : ""}
+        <div
+          class="${
+            this.copyStatus === "failed" ? "text-red-400" : "text-white/50"
+          } text-sm shrink-0"
+        >
+          ${
+            this.copyStatus === "copied"
+              ? translateText("common.copied")
+              : this.copyStatus === "failed"
+                ? translateText("common.failed_copy")
+                : ""
+          }
         </div>
       </button>
 
@@ -163,15 +178,17 @@ export class GraphicsPresetTools extends LitElement {
           .value=${this.importText}
           spellcheck="false"
           @input=${this.onImportTextInput}
-          class="w-full px-2 py-1.5 bg-black/40 border ${this.importError
-            ? "border-red-500"
-            : "border-white/20"} rounded-lg text-sm text-white font-mono"
+          class="w-full px-2 py-1.5 bg-black/40 border ${
+            this.importError ? "border-red-500" : "border-white/20"
+          } rounded-lg text-sm text-white font-mono"
         ></textarea>
-        ${this.importError
-          ? html`<div id="graphics-import-error" class="text-sm text-red-400">
-              ${translateText("graphics_setting.import_json_invalid")}
-            </div>`
-          : nothing}
+        ${
+          this.importError
+            ? html`<div id="graphics-import-error" class="text-sm text-red-400">
+                ${translateText("graphics_setting.import_json_invalid")}
+              </div>`
+            : nothing
+        }
         <button
           id="graphics-import-apply"
           class="self-start px-3 py-1.5 bg-white/10 hover:bg-white/20 rounded-lg text-sm text-white disabled:opacity-50"

@@ -18,34 +18,38 @@ vi.mock("lit/decorators.js", () => ({
 vi.mock("../../../../src/client/Utils", () => ({
   translateText: vi.fn((key: string) => key),
   renderDuration: vi.fn(),
+  showToast: vi.fn(),
+}));
+vi.mock("@openfront/engine-lib/Format", () => ({
   renderNumber: vi.fn(),
   renderTroops: vi.fn(),
-  showToast: vi.fn(),
 }));
 
 vi.mock("../../../../src/client/components/ui/ActionButton", () => ({
   actionButton: vi.fn((props: unknown) => props),
 }));
 
+vi.mock("../../../../src/client/components/LevelBadge", () => ({}));
+
 vi.mock("../../../../src/client/InGameModal", () => ({
   showInGameConfirm: vi.fn(),
   showInGameAlert: vi.fn(),
 }));
 
+import { GameType, PlayerType } from "@openfront/engine-api/game/GameTypes";
+import { EventBus } from "@openfront/shared/EventBus";
 import { actionButton } from "../../../../src/client/components/ui/ActionButton";
 import { PlayerModerationModal } from "../../../../src/client/hud/layers/PlayerModerationModal";
 import { PlayerPanel } from "../../../../src/client/hud/layers/PlayerPanel";
 import { PlayerReportModal } from "../../../../src/client/hud/layers/PlayerReportModal";
 import { showInGameConfirm } from "../../../../src/client/InGameModal";
+import { SendKickPlayerIntentEvent } from "../../../../src/client/LobbyEvents";
 import {
   PlayerReportedEvent,
-  SendKickPlayerIntentEvent,
   SendPlayerReportEvent,
 } from "../../../../src/client/Transport";
 import { showToast } from "../../../../src/client/Utils";
 import { PlayerView } from "../../../../src/client/view";
-import { EventBus } from "../../../../src/core/EventBus";
-import { GameType, PlayerType } from "../../../../src/core/game/Game";
 
 const mockActionButton = actionButton as unknown as ReturnType<typeof vi.fn>;
 
@@ -127,6 +131,34 @@ describe("PlayerPanel - kick player moderation", () => {
     mockActionButton.mockClear();
     (panel as any).renderModeration(notCreator, other, true);
     expect(renderedLabels()).toContain("player_panel.moderation");
+  });
+
+  test("offers staff moderation while watching, but never in a replay", () => {
+    const other = {
+      id: () => 2,
+      displayName: () => "Other",
+      type: () => PlayerType.Human,
+      clientID: () => "client-2",
+    } as unknown as PlayerView;
+
+    mockActionButton.mockClear();
+    (panel as any).renderModeration(null, other, true);
+    expect(renderedLabels()).toEqual(["player_panel.moderation"]);
+
+    mockActionButton.mockClear();
+    (panel as any).renderModeration(null, other, false);
+    expect(renderedLabels()).toEqual([]);
+
+    (panel as any).g = gameOfType(GameType.Public, false, true);
+    (panel as any).renderModeration(null, other, true);
+    expect(renderedLabels()).toEqual([]);
+  });
+
+  test("lead mods count as staff, reviewers do not", () => {
+    panel.setRole("mod");
+    expect((panel as any).isStaff).toBe(true);
+    panel.setRole("reviewer");
+    expect((panel as any).isStaff).toBe(false);
   });
 
   test("opens moderation modal and hides after a kick", () => {
@@ -341,9 +373,9 @@ describe("PlayerModerationModal - kick confirmation", () => {
   });
 
   describe("canKick", () => {
-    function makeModal(isAdmin: boolean) {
+    function makeModal(isStaff: boolean) {
       const modal = new PlayerModerationModal();
-      modal.isAdmin = isAdmin;
+      modal.isStaff = isStaff;
       return modal;
     }
 
@@ -368,6 +400,11 @@ describe("PlayerModerationModal - kick confirmation", () => {
       const modal = makeModal(true);
       // same object reference → other === my
       expect((modal as any).canKick(nonCreator, nonCreator)).toBe(false);
+    });
+
+    test("staff with no player of their own can kick", () => {
+      expect((makeModal(true) as any).canKick(null, humanOther)).toBe(true);
+      expect((makeModal(false) as any).canKick(null, humanOther)).toBe(false);
     });
 
     test("lobby creator can kick a valid other player", () => {

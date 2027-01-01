@@ -24,9 +24,29 @@
     "name": "Aceh"
   },
   {
+    "code": "Adal Sultanate",
+    "continent": "Africa",
+    "name": "Adal Sultanate"
+  },
+  {
     "code": "Circassia",
     "continent": "Europe",
     "name": "Adygea"
+  },
+  {
+    "code": "Aden State",
+    "continent": "Asia",
+    "name": "Aden State"
+  },
+  {
+    "code": "et-aa",
+    "continent": "Africa",
+    "name": "Addis Ababa"
+  },
+  {
+    "code": "et-af",
+    "continent": "Africa",
+    "name": "Afar"
   },
   {
     "code": "af",
@@ -39,6 +59,16 @@
     "name": "African Union"
   },
   {
+    "code": "Akha",
+    "continent": "Asia",
+    "name": "Akha"
+  },
+  {
+    "code": "et-am",
+    "continent": "Africa",
+    "name": "Amhara"
+  },
+  {
     "code": "es-an",
     "continent": "Europe",
     "name": "Andalusia"
@@ -47,6 +77,11 @@
     "code": "ag",
     "continent": "North America",
     "name": "Antigua and Barbuda"
+  },
+  {
+    "code": "Antankarana",
+    "continent": "Africa",
+    "name": "Antankarana"
   },
   {
     "code": "ai",
@@ -82,6 +117,11 @@
     "code": "Alaska",
     "continent": "North America",
     "name": "Alaska"
+  },
+  {
+    "code": "Alawi Sheikhdom",
+    "continent": "Asia",
+    "name": "Alawi Sheikhdom"
   },
   {
     "code": "alberta",
@@ -173,6 +213,11 @@
     "name": "Anishinaabe"
   },
   {
+    "code": "km-a",
+    "continent": "Africa",
+    "name": "Anjouan"
+  },
+  {
     "code": "gq-an",
     "continent": "Africa",
     "name": "Annobon"
@@ -191,6 +236,11 @@
     "code": "antipope",
     "continent": "Europe",
     "name": "Anti-Pope"
+  },
+  {
+    "code": "Aqrabi Sheikhdom",
+    "continent": "Asia",
+    "name": "Aqrabi Sheikhdom"
   },
   {
     "code": "aquitaine",
@@ -241,6 +291,11 @@
     "code": "sh-ac",
     "continent": "Africa",
     "name": "Ascension Island"
+  },
+  {
+    "code": "ASEAN",
+    "continent": "Asia",
+    "name": "ASEAN"
   },
   {
     "code": "Association of Caribbean States",
@@ -330,7 +385,7 @@
   {
     "code": "Azad Kashmir",
     "continent": "Asia",
-    "name": "Azad Kashmir"
+    "name": "Kashmir (Pak-administered)"
   },
   {
     "code": "az",
@@ -375,6 +430,11 @@
   {
     "code": "baguette",
     "name": "Baguette"
+  },
+  {
+    "code": "Baidah Sultanate",
+    "continent": "Asia",
+    "name": "Baidah Sultanate"
   },
   {
     "code": "es-ib",
@@ -427,6 +487,11 @@
     "name": "Bedford"
   },
   {
+    "code": "Beja",
+    "continent": "Africa",
+    "name": "Beja"
+  },
+  {
     "code": "by",
     "continent": "Europe",
     "name": "Belarus"
@@ -440,6 +505,11 @@
     "code": "bz",
     "continent": "North America",
     "name": "Belize"
+  },
+  {
+    "code": "et-be",
+    "continent": "Africa",
+    "name": "Benishangul-Gumuz"
   },
   {
     "code": "bj",
@@ -477,6 +547,11 @@
     "name": "Bonaire"
   },
   {
+    "code": "Bophuthatswana",
+    "continent": "Africa",
+    "name": "Bophuthatswana"
+  },
+  {
     "code": "ba",
     "continent": "Europe",
     "name": "Bosnia and Herzegovina"
@@ -486,6 +561,7 @@
     "continent": "Africa",
     "name": "Botswana"
   },
+
   {
     "code": "fr-bfc",
     "continent": "Europe",
@@ -539,6 +615,11 @@
     "code": "bn",
     "continent": "Asia",
     "name": "Brunei Darussalam"
+  },
+  {
+    "code": "Buddhism",
+    "continent": "Asia",
+    "name": "Buddhism"
   },
   {
     "code": "buenos_aires",
@@ -631,6 +712,16 @@
     "name": "Cantabria"
   },
   {
+    "code": "Cape Republic",
+    "continent": "Africa",
+    "name": "Cape Republic"
+  },
+  {
+    "code": "Cape Town",
+    "continent": "Africa",
+    "name": "Cape Town"
+  },
+  {
     "code": "Capybara",
     "name": "Capybara"
   },
@@ -643,6 +734,11 @@
     "code": "Carthage",
     "continent": "Africa",
     "name": "Carthage"
+  },
+  {
+    "code": "Cascadia",
+    "continent": "North America",
+    "name": "Cascadia"
   },
   {
     "code": "castille",
@@ -685,6 +781,11 @@
     "name": "Central African Republic"
   },
   {
+    "code": "et-ce",
+    "continent": "Africa",
+    "name": "Central Ethiopia"
+  },
+  {
     "code": "fr-cvl",
     "continent": "Europe",
     "name": "Centre-Val de Loire"
@@ -703,6 +804,11 @@
     "code": "td",
     "continent": "Africa",
     "name": "Chad"
+  },
+  {
+    "code": "Chagossians",
+    "continent": "Africa",
+    "name": "Chagossians"
   },
   {
     "code": "Chaldea",
@@ -780,6 +886,11 @@
     "name": "Chuvashia"
   },
   {
+    "code": "Ciskei",
+    "continent": "Africa",
+    "name": "Ciskei"
+  },
+  {
     "code": "cp",
     "name": "Clipperton Island"
   },
@@ -807,6 +918,11 @@
     "code": "km",
     "continent": "Africa",
     "name": "Comoros"
+  },
+  {
+    "code": "Comoros Islamic Republic",
+    "continent": "Africa",
+    "name": "Comoros Islamic Republic"
   },
   {
     "code": "Commonwealth",
@@ -957,6 +1073,16 @@
     "name": "Dallas"
   },
   {
+    "code": "Darfur",
+    "continent": "Africa",
+    "name": "Darfur"
+  },
+  {
+    "code": "Dathina Sheikhdom",
+    "continent": "Asia",
+    "name": "Dathina Sheikhdom"
+  },
+  {
     "code": "Delaware",
     "continent": "North America",
     "name": "Delaware"
@@ -972,6 +1098,11 @@
     "name": "Democratic Republic of the Congo"
   },
   {
+    "code": "Dervish State",
+    "continent": "Africa",
+    "name": "Dervish State"
+  },
+  {
     "code": "Deseret",
     "continent": "North America",
     "name": "Deseret"
@@ -985,6 +1116,11 @@
     "code": "Dilmun",
     "continent": "Asia",
     "name": "Dilmun"
+  },
+  {
+    "code": "et-dd",
+    "continent": "Africa",
+    "name": "Dire Dawa"
   },
   {
     "code": "District_of_Columbia",
@@ -1005,6 +1141,11 @@
     "code": "do",
     "continent": "North America",
     "name": "Dominican Republic"
+  },
+  {
+    "code": "Drenthe",
+    "continent": "Europe",
+    "name": "Drenthe"
   },
   {
     "code": "Duchy of Courland and Semigallia",
@@ -1039,6 +1180,11 @@
     "code": "1_Dyfed",
     "continent": "Europe",
     "name": "Dyfed"
+  },
+  {
+    "code": "East African Community",
+    "continent": "Africa",
+    "name": "East African Community"
   },
   {
     "code": "1_East Anglia",
@@ -1091,6 +1237,16 @@
     "name": "Emirate of Asir"
   },
   {
+    "code": "Emirate of Beihan",
+    "continent": "Asia",
+    "name": "Emirate of Beihan"
+  },
+  {
+    "code": "Emirate of Dhala",
+    "continent": "Asia",
+    "name": "Emirate of Dhala"
+  },
+  {
     "code": "granada",
     "continent": "Europe",
     "name": "Emirate of Granada"
@@ -1120,6 +1276,11 @@
     "code": "gq",
     "continent": "Africa",
     "name": "Equatorial Guinea"
+  },
+  {
+    "code": "Eritrea (Ethiopian)",
+    "continent": "Africa",
+    "name": "Eritrea (Ethiopian)"
   },
   {
     "code": "er",
@@ -1223,6 +1384,11 @@
     "name": "Flanders"
   },
   {
+    "code": "Flevoland",
+    "continent": "Europe",
+    "name": "Flevoland"
+  },
+  {
     "code": "Florida",
     "continent": "North America",
     "name": "Florida"
@@ -1248,6 +1414,11 @@
     "name": "Franche-Comté"
   },
   {
+    "code": "Franco-Columbians",
+    "continent": "North America",
+    "name": "Franco-Columbians"
+  },
+  {
     "code": "1_Franks",
     "continent": "Europe",
     "name": "Franks"
@@ -1267,6 +1438,11 @@
     "name": "French Guiana"
   },
   {
+    "code": "French Indochina",
+    "continent": "Asia",
+    "name": "French Indochina"
+  },
+  {
     "code": "pf",
     "continent": "Oceania",
     "name": "French Polynesia"
@@ -1279,6 +1455,11 @@
     "code": "tf",
     "continent": "Africa",
     "name": "French Southern Territories"
+  },
+  {
+    "code": "Friesland",
+    "continent": "Europe",
+    "name": "Friesland"
   },
   {
     "code": "ga",
@@ -1296,9 +1477,19 @@
     "name": "Galicia"
   },
   {
+    "code": "Galmudug",
+    "continent": "Africa",
+    "name": "Galmudug"
+  },
+  {
     "code": "gm",
     "continent": "Africa",
     "name": "Gambia"
+  },
+  {
+    "code": "et-ga",
+    "continent": "Africa",
+    "name": "Gambela"
   },
   {
     "code": "Gascony",
@@ -1314,6 +1505,16 @@
     "code": "Garifuna",
     "continent": "North America",
     "name": "Garifuna"
+  },
+  {
+    "code": "Gazankulu",
+    "continent": "Africa",
+    "name": "Gazankulu"
+  },
+  {
+    "code": "Gelderland",
+    "continent": "Europe",
+    "name": "Gelderland"
   },
   {
     "code": "ge",
@@ -1367,6 +1568,16 @@
     "name": "Golden Horde"
   },
   {
+    "code": "Good Hope",
+    "continent": "Africa",
+    "name": "Good Hope"
+  },
+  {
+    "code": "Goshen",
+    "continent": "Africa",
+    "name": "Goshen"
+  },
+  {
     "code": "fr-ges",
     "continent": "Europe",
     "name": "Grand Est"
@@ -1387,6 +1598,16 @@
     "name": "Grand Duchy of Tuscany"
   },
   {
+    "code": "km-g",
+    "continent": "Africa",
+    "name": "Grande Comore"
+  },
+  {
+    "code": "Greater London",
+    "continent": "Europe",
+    "name": "Greater London"
+  },
+  {
     "code": "gr",
     "continent": "Europe",
     "name": "Greece"
@@ -1400,6 +1621,11 @@
     "code": "gd",
     "continent": "North America",
     "name": "Grenada"
+  },
+  {
+    "code": "Groningen",
+    "continent": "Europe",
+    "name": "Groningen"
   },
   {
     "code": "gp",
@@ -1472,6 +1698,11 @@
     "name": "Hamburg"
   },
   {
+    "code": "Hanoi",
+    "continent": "Asia",
+    "name": "Hanoi"
+  },
+  {
     "code": "haida_flag",
     "continent": "North America",
     "name": "Haida"
@@ -1480,6 +1711,16 @@
     "code": "nu-hak",
     "continent": "Oceania",
     "name": "Hakupu"
+  },
+  {
+    "code": "et-ha",
+    "continent": "Africa",
+    "name": "Harari"
+  },
+  {
+    "code": "Haushabi",
+    "continent": "Asia",
+    "name": "Haushabi Sultanate"
   },
   {
     "code": "fr-hdf",
@@ -1499,6 +1740,16 @@
     "code": "DE-HE",
     "continent": "Europe",
     "name": "Hesse"
+  },
+  {
+    "code": "Hirshabelle",
+    "continent": "Africa",
+    "name": "Hirshabelle"
+  },
+  {
+    "code": "Hmong",
+    "continent": "Asia",
+    "name": "Hmong"
   },
   {
     "code": "Holy Roman Empire",
@@ -1661,6 +1912,11 @@
     "name": "Jordan"
   },
   {
+    "code": "Jubaland",
+    "continent": "Africa",
+    "name": "Jubaland"
+  },
+  {
     "code": "Jujuy",
     "continent": "South America",
     "name": "Jujuy"
@@ -1686,9 +1942,19 @@
     "name": "Kansas"
   },
   {
+    "code": "Karelians",
+    "continent": "Europe",
+    "name": "Karelians"
+  },
+  {
     "code": "Karelo-Finnish SSR",
     "continent": "Europe",
     "name": "Karelo-Finnish SSR"
+  },
+  {
+    "code": "Kathiri State",
+    "continent": "Asia",
+    "name": "Kathiri State"
   },
   {
     "code": "Kayah",
@@ -1751,6 +2017,11 @@
     "name": "Key West"
   },
   {
+    "code": "Khatumo",
+    "continent": "Africa",
+    "name": "Khatumo"
+  },
+  {
     "code": "Khemet",
     "continent": "Africa",
     "name": "Khemet"
@@ -1759,6 +2030,16 @@
     "code": "Khiva",
     "continent": "Asia",
     "name": "Khiva"
+  },
+  {
+    "code": "Khmer Loeu",
+    "continent": "Asia",
+    "name": "Khmer Loeu"
+  },
+  {
+    "code": "Khoisan",
+    "continent": "Africa",
+    "name": "Khoisan"
   },
   {
     "code": "Kingdom of Araucania and Patagonia",
@@ -1819,6 +2100,11 @@
     "code": "Kingdom of Judah",
     "continent": "Asia",
     "name": "Kingdom of Judah"
+  },
+  {
+    "code": "Kingdom of Laos",
+    "continent": "Asia",
+    "name": "Kingdom of Laos"
   },
   {
     "code": "kingdom_of_portugal",
@@ -1905,6 +2191,16 @@
     "name": "Kuwait"
   },
   {
+    "code": "KwaNdebele",
+    "continent": "Africa",
+    "name": "KwaNdebele"
+  },
+  {
+    "code": "KwaZulu",
+    "continent": "Africa",
+    "name": "KwaZulu"
+  },
+  {
     "code": "kg",
     "continent": "Asia",
     "name": "Kyrgyzstan"
@@ -1984,6 +2280,11 @@
     "name": "Lebanon"
   },
   {
+    "code": "Lebowa",
+    "continent": "Africa",
+    "name": "Lebowa"
+  },
+  {
     "code": "Leinster",
     "continent": "Europe",
     "name": "Leinster"
@@ -2033,6 +2334,11 @@
     "name": "Lihyan"
   },
   {
+    "code": "Limburg",
+    "continent": "Europe",
+    "name": "Limburg"
+  },
+  {
     "code": "Lincoln",
     "continent": "North America",
     "name": "Lincoln"
@@ -2055,6 +2361,11 @@
     "code": "Lithuanian SSR",
     "continent": "Europe",
     "name": "Lithuanian SSR"
+  },
+  {
+    "code": "gb-lnd",
+    "continent": "Europe",
+    "name": "London"
   },
   {
     "code": "Los Altos",
@@ -2080,6 +2391,11 @@
     "code": "Louisiana",
     "continent": "North America",
     "name": "Louisiana"
+  },
+  {
+    "code": "Lower Aulaqi Sultanate",
+    "continent": "Asia",
+    "name": "Lower Aulaqi Sultanate"
   },
   {
     "code": "DE-NI",
@@ -2132,6 +2448,16 @@
     "name": "Madagascar"
   },
   {
+    "code": "pt-ma",
+    "continent": "Africa",
+    "name": "Madeira"
+  },
+  {
+    "code": "Mahra Sultanate",
+    "continent": "Asia",
+    "name": "Mahra Sultanate"
+  },
+  {
     "code": "Maine (1901)",
     "continent": "North America",
     "name": "Maine (1901)"
@@ -2145,6 +2471,11 @@
     "code": "Majapahit",
     "continent": "Asia",
     "name": "Majapahit"
+  },
+  {
+    "code": "Mandalay",
+    "continent": "Asia",
+    "name": "Mandalay"
   },
   {
     "code": "Massachusetts (Naval)",
@@ -2162,6 +2493,11 @@
     "name": "Malacca"
   },
   {
+    "code": "Malagasy Protectorate",
+    "continent": "Africa",
+    "name": "Malagasy Protectorate"
+  },
+  {
     "code": "mw",
     "continent": "Africa",
     "name": "Malawi"
@@ -2170,6 +2506,11 @@
     "code": "my",
     "continent": "Asia",
     "name": "Malaysia"
+  },
+  {
+    "code": "Malaya",
+    "continent": "Asia",
+    "name": "Malaya"
   },
   {
     "code": "mv",
@@ -2276,6 +2617,16 @@
     "name": "Mercia"
   },
   {
+    "code": "Merina Kingdom",
+    "continent": "Africa",
+    "name": "Merina Kingdom"
+  },
+  {
+    "code": "Merina",
+    "continent": "Africa",
+    "name": "Merina"
+  },
+  {
     "code": "GB-Merseyside",
     "continent": "Europe",
     "name": "Merseyside"
@@ -2341,6 +2692,11 @@
     "name": "Mobile"
   },
   {
+    "code": "km-m",
+    "continent": "Africa",
+    "name": "Moheli"
+  },
+  {
     "code": "Moldavian SSR",
     "continent": "Europe",
     "name": "Moldavian SSR"
@@ -2401,9 +2757,24 @@
     "name": "Mount Athos"
   },
   {
+    "code": "Mozambique PR",
+    "continent": "Africa",
+    "name": "Mozambique People's Republic"
+  },
+  {
     "code": "mz",
     "continent": "Africa",
     "name": "Mozambique"
+  },
+  {
+    "code": "za-mp",
+    "continent": "Africa",
+    "name": "Mpumalanga"
+  },
+  {
+    "code": "Mughal Empire",
+    "continent": "Asia",
+    "name": "Mughal Empire"
   },
   {
     "code": "Mulgimaa",
@@ -2419,6 +2790,11 @@
     "code": "es-mc",
     "continent": "Europe",
     "name": "Murcia"
+  },
+  {
+    "code": "Musqueam",
+    "continent": "North America",
+    "name": "Musqueam"
   },
   {
     "code": "mm",
@@ -2454,6 +2830,11 @@
     "code": "pa-nt",
     "continent": "North America",
     "name": "Naso Tjër Di"
+  },
+  {
+    "code": "Natalia Republic",
+    "continent": "Africa",
+    "name": "Natalia Republic"
   },
   {
     "code": "NATO",
@@ -2584,9 +2965,19 @@
     "name": "Ngäbe-Buglé"
   },
   {
+    "code": "Nguyen Dynasty",
+    "continent": "Asia",
+    "name": "Nguyễn Dynasty"
+  },
+  {
     "code": "ni",
     "continent": "North America",
     "name": "Nicaragua"
+  },
+  {
+    "code": "Nieuwe Republiek",
+    "continent": "Africa",
+    "name": "Nieuwe Republiek"
   },
   {
     "code": "ne",
@@ -2599,6 +2990,11 @@
     "name": "Nigeria"
   },
   {
+    "code": "Nisga'a",
+    "continent": "North America",
+    "name": "Nisga'a"
+  },
+  {
     "code": "nu",
     "continent": "Oceania",
     "name": "Niue"
@@ -2607,6 +3003,16 @@
     "code": "Noarootsi",
     "continent": "Europe",
     "name": "Noarootsi"
+  },
+  {
+    "code": "North_Brabant",
+    "continent": "Europe",
+    "name": "Noord-Brabant"
+  },
+  {
+    "code": "North_Holland",
+    "continent": "Europe",
+    "name": "Noord-Holland"
   },
   {
     "code": "nf",
@@ -2699,6 +3105,16 @@
     "name": "Nova Scotia"
   },
   {
+    "code": "Novgorod Republic",
+    "continent": "Europe",
+    "name": "Novgorod Republic"
+  },
+  {
+    "code": "Nunatsiavut",
+    "continent": "North America",
+    "name": "Nunatsiavut"
+  },
+  {
     "code": "Nunavik",
     "continent": "North America",
     "name": "Nunavik"
@@ -2712,6 +3128,11 @@
     "code": "1_Occitania",
     "continent": "Europe",
     "name": "Occitania"
+  },
+  {
+    "code": "Ogaden",
+    "continent": "Africa",
+    "name": "Ogaden"
   },
   {
     "code": "Ohio",
@@ -2732,6 +3153,11 @@
     "code": "ontario",
     "continent": "North America",
     "name": "Ontario"
+  },
+  {
+    "code": "Orange Free State",
+    "continent": "Africa",
+    "name": "Orange Free State"
   },
   {
     "code": "Order Of Malta",
@@ -2759,6 +3185,11 @@
     "name": "Orlando"
   },
   {
+    "code": "et-or",
+    "continent": "Africa",
+    "name": "Oromia"
+  },
+  {
     "code": "nz-otago",
     "continent": "Oceania",
     "name": "Otago"
@@ -2767,6 +3198,11 @@
     "code": "Ottoman Empire",
     "continent": "Asia",
     "name": "Ottoman Empire"
+  },
+  {
+    "code": "Overijssel",
+    "continent": "Europe",
+    "name": "Overijssel"
   },
   {
     "code": "Pahang",
@@ -2842,6 +3278,11 @@
     "code": "Pennsylvania",
     "continent": "North America",
     "name": "Pennsylvania"
+  },
+  {
+    "code": "Perlis",
+    "continent": "Asia",
+    "name": "Perlis"
   },
   {
     "code": "pe",
@@ -2973,6 +3414,11 @@
     "name": "Puerto Rico"
   },
   {
+    "code": "Puntland",
+    "continent": "Africa",
+    "name": "Puntland"
+  },
+  {
     "code": "Purple Flag",
     "name": "Purple Flag"
   },
@@ -2992,6 +3438,11 @@
     "name": "Qing Dynasty"
   },
   {
+    "code": "Qu'aiti Sultanate",
+    "continent": "Asia",
+    "name": "Qu'aiti Sultanate"
+  },
+  {
     "code": "Quebec",
     "continent": "North America",
     "name": "Quebec"
@@ -3000,6 +3451,11 @@
     "code": "aus_quelan",
     "continent": "Oceania",
     "name": "Queensland"
+  },
+  {
+    "code": "QwaQwa",
+    "continent": "Africa",
+    "name": "QwaQwa"
   },
   {
     "code": "Rakhine",
@@ -3090,6 +3546,11 @@
     "code": "Rio Negro",
     "continent": "South America",
     "name": "Rio Negro"
+  },
+  {
+    "code": "mu-ro",
+    "continent": "Africa",
+    "name": "Rodrigues"
   },
   {
     "code": "SPQR",
@@ -3566,6 +4027,11 @@
     "name": "Sabah"
   },
   {
+    "code": "Sagaing",
+    "continent": "Asia",
+    "name": "Sagaing"
+  },
+  {
     "code": "bl",
     "continent": "North America",
     "name": "Saint Barthélemy"
@@ -3764,6 +4230,16 @@
     "name": "Seychelles"
   },
   {
+    "code": "Shan State",
+    "continent": "Asia",
+    "name": "Shan State"
+  },
+  {
+    "code": "Sheikdom of Upper Asir",
+    "continent": "Asia",
+    "name": "Sheikdom of Upper Asir"
+  },
+  {
     "code": "Siam",
     "continent": "Asia",
     "name": "Siam"
@@ -3777,6 +4253,11 @@
     "code": "Sicily",
     "continent": "Europe",
     "name": "Sicily"
+  },
+  {
+    "code": "et-si",
+    "continent": "Africa",
+    "name": "Sidama"
   },
   {
     "code": "sl",
@@ -3843,14 +4324,29 @@
     "name": "Solomon Islands"
   },
   {
+    "code": "et-so",
+    "continent": "Africa",
+    "name": "Somali Region"
+  },
+  {
     "code": "so",
     "continent": "Africa",
     "name": "Somalia"
   },
   {
+    "code": "Somaliland",
+    "continent": "Africa",
+    "name": "Somaliland"
+  },
+  {
     "code": "za",
     "continent": "Africa",
     "name": "South Africa"
+  },
+  {
+    "code": "South Arabia Federation",
+    "continent": "Asia",
+    "name": "South Arabia Federation"
   },
   {
     "code": "aus_souaus",
@@ -3868,6 +4364,11 @@
     "name": "South Dakota"
   },
   {
+    "code": "et-se",
+    "continent": "Africa",
+    "name": "South Ethiopia"
+  },
+  {
     "code": "gs",
     "continent": "Antarctica",
     "name": "South Georgia and the South Sandwich Islands"
@@ -3878,9 +4379,29 @@
     "name": "South Korea"
   },
   {
+    "code": "South Kordofan",
+    "continent": "Africa",
+    "name": "South Kordofan"
+  },
+  {
     "code": "ss",
     "continent": "Africa",
     "name": "South Sudan"
+  },
+  {
+    "code": "South Vietnam",
+    "continent": "Asia",
+    "name": "South Vietnam"
+  },
+  {
+    "code": "et-sw",
+    "continent": "Africa",
+    "name": "South West Ethiopia"
+  },
+  {
+    "code": "South West Somalia",
+    "continent": "Africa",
+    "name": "South West Somalia"
   },
   {
     "code": "south yemen",
@@ -3923,6 +4444,11 @@
     "name": "State of Palestine"
   },
   {
+    "code": "Stellaland",
+    "continent": "Africa",
+    "name": "Stellaland"
+  },
+  {
     "code": "1_Strathclyde",
     "continent": "Europe",
     "name": "Strathclyde"
@@ -3931,6 +4457,31 @@
     "code": "sd",
     "continent": "Africa",
     "name": "Sudan"
+  },
+  {
+    "code": "Mahdist Sudan",
+    "continent": "Africa",
+    "name": "Sudanese Mahdiyya"
+  },
+  {
+    "code": "Sultanate of Fadhli",
+    "continent": "Asia",
+    "name": "Sultanate of Fadhli"
+  },
+  {
+    "code": "Sultanate of Lahej",
+    "continent": "Asia",
+    "name": "Sultanate of Lahej"
+  },
+  {
+    "code": "Sultanate of Lower Yafa",
+    "continent": "Asia",
+    "name": "Sultanate of Lower Yafa"
+  },
+  {
+    "code": "Sultanate of Mogadishu",
+    "continent": "Africa",
+    "name": "Sultanate of Mogadishu"
   },
   {
     "code": "Sultanate of Nejd",
@@ -4073,9 +4624,19 @@
     "name": "Tibet"
   },
   {
+    "code": "Tibetan Empire",
+    "continent": "Asia",
+    "name": "Tibetan Empire"
+  },
+  {
     "code": "Tierra del Fuego",
     "continent": "South America",
     "name": "Tierra del Fuego"
+  },
+  {
+    "code": "et-ti",
+    "continent": "Africa",
+    "name": "Tigray"
   },
   {
     "code": "tl",
@@ -4103,6 +4664,16 @@
     "name": "Tonga"
   },
   {
+    "code": "Transkei",
+    "continent": "Africa",
+    "name": "Transkei"
+  },
+  {
+    "code": "Transvaal",
+    "continent": "Africa",
+    "name": "Transvaal"
+  },
+  {
     "code": "Transylvania",
     "continent": "Europe",
     "name": "Transylvania"
@@ -4121,6 +4692,11 @@
     "code": "Trucial States",
     "continent": "Asia",
     "name": "Trucial States"
+  },
+  {
+    "code": "Tsardom of Russia",
+    "continent": "Europe",
+    "name": "Tsardom of Russia"
   },
   {
     "code": "Tucuman",
@@ -4247,6 +4823,16 @@
     "name": "Upper Silesia"
   },
   {
+    "code": "Upper Skagit",
+    "continent": "North America",
+    "name": "Upper Skagit"
+  },
+  {
+    "code": "Upper Yafa",
+    "continent": "Asia",
+    "name": "Upper Yafa"
+  },
+  {
     "code": "Urartu",
     "continent": "Asia",
     "name": "Urartu"
@@ -4260,6 +4846,11 @@
     "code": "Utah",
     "continent": "North America",
     "name": "Utah"
+  },
+  {
+    "code": "Utrecht",
+    "continent": "Europe",
+    "name": "Utrecht"
   },
   {
     "code": "Uzbek SSR",
@@ -4282,6 +4873,11 @@
     "name": "Valencia Republic"
   },
   {
+    "code": "Vancouver",
+    "continent": "North America",
+    "name": "Vancouver"
+  },
+  {
     "code": "vu",
     "continent": "Oceania",
     "name": "Vanuatu"
@@ -4290,6 +4886,11 @@
     "code": "va",
     "continent": "Europe",
     "name": "Vatican City"
+  },
+  {
+    "code": "Venda",
+    "continent": "Africa",
+    "name": "Venda"
   },
   {
     "code": "ve",
@@ -4317,6 +4918,11 @@
     "name": "Victoria"
   },
   {
+    "code": "Viet Cong",
+    "continent": "Asia",
+    "name": "Viet Cong"
+  },
+  {
     "code": "vn",
     "continent": "Asia",
     "name": "Vietnam"
@@ -4342,6 +4948,11 @@
     "name": "Vojvodina"
   },
   {
+    "code": "Voortrekker",
+    "continent": "Africa",
+    "name": "Voortrekker"
+  },
+  {
     "code": "Vorumaa",
     "continent": "Europe",
     "name": "Võrumaa"
@@ -4355,6 +4966,11 @@
     "code": "Wa State",
     "continent": "Asia",
     "name": "Wa State"
+  },
+  {
+    "code": "Wahidi Sultanate of Balhaf",
+    "continent": "Asia",
+    "name": "Wahidi Sultanate of Balhaf"
   },
   {
     "code": "gb-wls",
@@ -4417,6 +5033,11 @@
     "name": "West Virginia"
   },
   {
+    "code": "Western Canada",
+    "continent": "North America",
+    "name": "Western Canada"
+  },
+  {
     "code": "eh",
     "continent": "Africa",
     "name": "Western Sahara"
@@ -4434,6 +5055,11 @@
     "code": "Wyoming",
     "continent": "North America",
     "name": "Wyoming"
+  },
+  {
+    "code": "Yangon",
+    "continent": "Asia",
+    "name": "Yangon"
   },
   {
     "code": "Yellow_Flag",
@@ -4460,6 +5086,11 @@
     "name": "Yukon"
   },
   {
+    "code": "Yuułuʔiłʔatḥ",
+    "continent": "North America",
+    "name": "Yuułuʔiłʔatḥ"
+  },
+  {
     "code": "Zaire",
     "continent": "Africa",
     "name": "Zaire"
@@ -4470,9 +5101,19 @@
     "name": "Zambia"
   },
   {
+    "code": "Zanzibar",
+    "continent": "Africa",
+    "name": "Zanzibar"
+  },
+  {
     "code": "zayyanid",
     "continent": "Africa",
     "name": "Zayyanid Sultanate"
+  },
+  {
+    "code": "Zeeland",
+    "continent": "Europe",
+    "name": "Zeeland"
   },
   {
     "code": "Zheleznogorsk",
@@ -4483,5 +5124,15 @@
     "code": "zw",
     "continent": "Africa",
     "name": "Zimbabwe"
+  },
+  {
+    "code": "South_Holland",
+    "continent": "Europe",
+    "name": "Zuid-Holland"
+  },
+  {
+    "code": "Zulu",
+    "continent": "Africa",
+    "name": "Zulu"
   }
 ]

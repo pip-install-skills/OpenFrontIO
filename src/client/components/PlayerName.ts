@@ -1,8 +1,10 @@
+import { isVerifiedUsername } from "@openfront/shared/ApiSchemas";
+import type { StaffRole } from "@openfront/shared/StaffTag";
 import { html, LitElement, nothing } from "lit";
 import { customElement, property } from "lit/decorators.js";
-import { isVerifiedUsername } from "../../core/ApiSchemas";
 import { translateText } from "../Utils";
 import "./CopyButton";
+import { staffTagTemplate } from "./StaffTag";
 import { usernameText } from "./ui/UsernameText";
 import { verifiedBadge } from "./ui/VerifiedBadge";
 
@@ -27,6 +29,9 @@ export class PlayerName extends LitElement {
   // Styling override for the clickable name (e.g. leaderboard rows keep
   // their original bold look instead of the publicId-chip look).
   @property({ type: String }) nameClass = "";
+  // The staff tag, drawn before the name in place of a clan tag (null for
+  // none). Display only.
+  @property({ attribute: false }) staffRole: StaffRole | null = null;
 
   createRenderRoot() {
     return this;
@@ -51,26 +56,35 @@ export class PlayerName extends LitElement {
     // (dates, role chips) while keeping the badge glued to the name.
     return html`
       <span class="inline-flex items-center gap-1.5 min-w-0 max-w-full">
-        ${this.onNameClick
-          ? html`<button
-              type="button"
-              class=${this.nameClass !== ""
-                ? this.nameClass
-                : "text-xs text-white/60 font-mono bg-white/5 px-2 py-0.5 rounded border border-white/5 hover:bg-white/10 hover:text-white transition-colors"}
-              title=${translateText("player_profile.view")}
-              aria-label=${translateText("player_profile.view")}
-              @click=${() => this.onNameClick?.()}
-            >
-              ${nameContent ?? displayName}
-            </button>`
-          : html`<copy-button
-              compact
-              .copyText=${copyText}
-              .displayText=${displayName}
-              .displayContent=${nameContent}
-              .showVisibilityToggle=${false}
-              .showCopyIcon=${false}
-            ></copy-button>`}
+        ${
+          this.staffRole
+            ? staffTagTemplate(this.staffRole, true, "text-base")
+            : nothing
+        }
+        ${
+          this.onNameClick
+            ? html`<button
+                type="button"
+                class=${
+                  this.nameClass !== ""
+                    ? this.nameClass
+                    : "text-xs text-white/60 font-mono bg-white/5 px-2 py-0.5 rounded border border-white/5 hover:bg-white/10 hover:text-white transition-colors"
+                }
+                title=${translateText("player_profile.view")}
+                aria-label=${translateText("player_profile.view")}
+                @click=${() => this.onNameClick?.()}
+              >
+                ${nameContent ?? displayName}
+              </button>`
+            : html`<copy-button
+                compact
+                .copyText=${copyText}
+                .displayText=${displayName}
+                .displayContent=${nameContent}
+                .showVisibilityToggle=${false}
+                .showCopyIcon=${false}
+              ></copy-button>`
+        }
         ${isVerifiedUsername(this.username) ? verifiedBadge() : nothing}
       </span>
     `;

@@ -1,34 +1,41 @@
+import { assetUrl } from "@openfront/shared/AssetUrls";
 import { LitElement, html } from "lit";
 import { customElement } from "lit/decorators.js";
-import { assetUrl } from "../../core/AssetUrls";
+import { on, whileConnected } from "../Lifecycle";
+import { featureSeen } from "../NewFeatures";
 import "./NavAccountMenu";
+import { StoreNewBadgeController } from "../StoreNewBadge";
 import { NavNotificationsController } from "./NavNotificationsController";
+import { FeatureSeenController, newBadge } from "./NewBadge";
 import "./NavUtilityIcons";
 
 @customElement("desktop-nav-bar")
 export class DesktopNavBar extends LitElement {
   private _notifications = new NavNotificationsController(this);
+  protected featureSeenController = new FeatureSeenController(this);
+  // NEW over the Store link while it has something unseen; it replaces
+  // the Store dot meanwhile.
+  private storeNewBadge = new StoreNewBadgeController(this);
 
   createRenderRoot() {
     return this;
   }
 
+  constructor() {
+    super();
+    whileConnected(this, () => on(window, "showPage", this._onShowPage));
+  }
+
   connectedCallback() {
     super.connectedCallback();
-    window.addEventListener("showPage", this._onShowPage);
 
     const current = window.currentPageId;
     if (current) {
       // Wait for render
-      this.updateComplete.then(() => {
+      void this.updateComplete.then(() => {
         this._updateActiveState(current);
       });
     }
-  }
-
-  disconnectedCallback() {
-    super.disconnectedCallback();
-    window.removeEventListener("showPage", this._onShowPage);
   }
 
   private _onShowPage = (e: Event) => {
@@ -50,9 +57,11 @@ export class DesktopNavBar extends LitElement {
     window.currentPageId ??= "page-play";
     const currentPage = window.currentPageId;
 
+    // Scaled to 3/4 on compact screens (styles.css), e.g. Poki's frame. The bar,
+    // not the sticky host, so the host's offset below a header ad stays exact.
     return html`
       <nav
-        class="hidden lg:flex w-full bg-zinc-900/90 backdrop-blur-md items-center justify-center gap-8 py-4 shrink-0 z-50 relative"
+        class="hidden lg:flex w-full bg-zinc-900/90 backdrop-blur-md items-center justify-center gap-8 py-4 shrink-0 z-50 relative compact:[zoom:0.75]"
       >
         <div class="flex flex-col items-center justify-center">
           <div class="h-8">
@@ -68,50 +77,81 @@ export class DesktopNavBar extends LitElement {
           ></div>
         </div>
         <button
-          class="nav-menu-item ${currentPage === "page-play"
-            ? "active"
-            : ""} text-white/70 hover:text-malibu-blue  font-medium tracking-wider uppercase cursor-pointer transition-colors [&.active]:text-malibu-blue "
+          class="nav-menu-item ${
+            currentPage === "page-play" ? "active" : ""
+          } text-white/70 hover:text-malibu-blue  font-medium tracking-wider uppercase cursor-pointer transition-colors [&.active]:text-malibu-blue "
           data-page="page-play"
           data-i18n="main.play"
         ></button>
         <!-- Desktop Navigation Menu Items -->
-        <div class="relative no-crazygames">
+        <div class="relative no-game-portal">
           <button
-            class="nav-menu-item ${currentPage === "page-item-store"
-              ? "active"
-              : ""} text-white/70 hover:text-malibu-blue  font-medium tracking-wider uppercase cursor-pointer transition-colors [&.active]:text-malibu-blue "
+            class="nav-menu-item ${
+              currentPage === "page-item-store" ? "active" : ""
+            } text-white/70 hover:text-malibu-blue  font-medium tracking-wider uppercase cursor-pointer transition-colors [&.active]:text-malibu-blue "
             data-page="page-item-store"
             data-i18n="main.store"
             @click=${this._notifications.onStoreClick}
           ></button>
-          ${this._notifications.showStoreDot()
-            ? html`
-                <span
-                  class="absolute -top-1 -right-1 w-2 h-2 bg-red-500 rounded-full animate-ping"
-                ></span>
-                <span
-                  class="absolute -top-1 -right-1 w-2 h-2 bg-red-500 rounded-full"
-                ></span>
-              `
-            : ""}
+          ${
+            this.storeNewBadge.shown()
+              ? newBadge("absolute -top-3.5 -right-6")
+              : this._notifications.showStoreDot()
+                ? html`
+                    <span
+                      class="absolute -top-1 -right-1 w-2 h-2 bg-red-500 rounded-full animate-ping"
+                    ></span>
+                    <span
+                      class="absolute -top-1 -right-1 w-2 h-2 bg-red-500 rounded-full"
+                    ></span>
+                  `
+                : ""
+          }
         </div>
-        <button
-          class="nav-menu-item ${currentPage === "page-inventory"
-            ? "active"
-            : ""} text-white/70 hover:text-malibu-blue font-medium tracking-wider uppercase cursor-pointer transition-colors [&.active]:text-malibu-blue"
-          data-page="page-inventory"
-          data-i18n="main.inventory"
-        ></button>
+        <div class="relative">
+          <button
+            class="nav-menu-item ${
+              currentPage === "page-inventory" ? "active" : ""
+            } text-white/70 hover:text-malibu-blue font-medium tracking-wider uppercase cursor-pointer transition-colors [&.active]:text-malibu-blue"
+            data-page="page-inventory"
+            data-i18n="main.inventory"
+          ></button>
+          ${
+            this._notifications.showInventoryDot()
+              ? html`
+                  <span
+                    data-nav-inventory-dot
+                    class="absolute -top-1 -right-1 w-2 h-2 bg-red-500 rounded-full animate-ping"
+                  ></span>
+                  <span
+                    class="absolute -top-1 -right-1 w-2 h-2 bg-red-500 rounded-full"
+                  ></span>
+                `
+              : ""
+          }
+        </div>
         <button
           class="nav-menu-item text-white/70 hover:text-malibu-blue  font-medium tracking-wider uppercase cursor-pointer transition-colors [&.active]:text-malibu-blue "
           data-page="page-leaderboard"
           data-i18n="main.leaderboard"
         ></button>
         <button
-          class="no-crazygames nav-menu-item text-white/70 hover:text-blue-500 font-medium tracking-wider uppercase cursor-pointer transition-colors [&.active]:text-blue-500"
+          class="no-game-portal nav-menu-item text-white/70 hover:text-blue-500 font-medium tracking-wider uppercase cursor-pointer transition-colors [&.active]:text-blue-500"
           data-page="page-clan"
           data-i18n="main.clans"
         ></button>
+        <div class="relative no-game-portal">
+          <button
+            class="nav-menu-item text-white/70 hover:text-malibu-blue font-medium tracking-wider uppercase cursor-pointer transition-colors [&.active]:text-malibu-blue"
+            data-page="page-scenarios"
+            data-i18n="main.scenarios"
+          ></button>
+          ${
+            featureSeen("scenarios")
+              ? ""
+              : newBadge("absolute -top-3.5 -right-6")
+          }
+        </div>
         <!-- Utility cluster: bell, help, settings and the profile control are
              account/notification/utility affordances rather than page links,
              so they sit tight together behind a divider instead of in the nav
@@ -120,6 +160,14 @@ export class DesktopNavBar extends LitElement {
           <nav-utility-icons size="desktop"></nav-utility-icons>
           <nav-account-menu variant="desktop"></nav-account-menu>
         </div>
+        <div
+          class="christmas-lights-strip absolute left-0 right-0 top-full h-0 overflow-visible pointer-events-none"
+          aria-hidden="true"
+        ></div>
+        <div
+          class="new-year-bunting absolute left-0 right-0 top-full h-0 overflow-visible pointer-events-none"
+          aria-hidden="true"
+        ></div>
       </nav>
     `;
   }

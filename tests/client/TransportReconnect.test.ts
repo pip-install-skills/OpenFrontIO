@@ -1,11 +1,11 @@
-import { afterEach, beforeEach, describe, expect, it, Mock, vi } from "vitest";
-import { CloseCode, CloseReason } from "../../src/core/CloseCodes";
-import { EventBus } from "../../src/core/EventBus";
-import { ServerMessage } from "../../src/core/Schemas";
+import { CloseCode, CloseReason } from "@openfront/shared/CloseCodes";
+import { EventBus } from "@openfront/shared/EventBus";
+import { ServerMessage } from "@openfront/shared/WireSchemas";
 import {
   decodeClientMessage,
   encodeServerMessage,
-} from "../../src/core/ZbinWire";
+} from "@openfront/shared/ZbinWire";
+import { afterEach, beforeEach, describe, expect, it, Mock, vi } from "vitest";
 import { testGameConfig } from "../util/Wire";
 
 // Transport's reconnect policy against a scripted WebSocket: which close
@@ -26,6 +26,8 @@ vi.mock("../../src/client/Auth", () => ({
   // The rejoin frame is schema-validated on decode: token must be a UUID.
   getPlayToken: async () => "8f1d2c3e-4b5a-4c6d-8e7f-90a1b2c3d4e5",
 }));
+const broadcastFreshUserMe = vi.hoisted(() => vi.fn(async () => false));
+vi.mock("../../src/client/Cosmetics", () => ({ broadcastFreshUserMe }));
 vi.mock("../../src/client/LocalServer", () => ({
   LocalServer: class {},
 }));
@@ -40,10 +42,14 @@ vi.mock("../../src/client/Utils", () => ({
   translateText: (key: string, params?: Record<string, unknown>) =>
     params === undefined ? key : `${key} ${JSON.stringify(params)}`,
   homeHref: () => "/",
+  exitGame: vi.fn(() => {
+    window.location.href = "/";
+  }),
 }));
 
 import type { LobbyConfig } from "../../src/client/ClientGameRunner";
-import { SendSpectateEvent, Transport } from "../../src/client/Transport";
+import { SendSpectateEvent } from "../../src/client/LobbyEvents";
+import { Transport } from "../../src/client/Transport";
 
 type Script = (ws: FakeWebSocket) => void;
 
@@ -65,6 +71,7 @@ class FakeWebSocket {
   binaryType = "blob";
   sent: Uint8Array[] = [];
   clientClosed = false;
+  clientCloseCode: number | undefined;
   private talk: ReturnType<typeof setInterval> | null = null;
 
   onopen: (() => void) | null = null;
@@ -84,9 +91,10 @@ class FakeWebSocket {
 
   // Client-initiated close. Browsers fire onclose asynchronously; Transport
   // nulls the handlers before closing, so this must not be observable.
-  close() {
+  close(code?: number) {
     if (this.readyState === FakeWebSocket.CLOSED) return;
     this.clientClosed = true;
+    this.clientCloseCode = code;
     this.readyState = FakeWebSocket.CLOSED;
     this.stopTalking();
     setTimeout(() => this.onclose?.({ code: 1006, reason: "" }), 0);
@@ -292,6 +300,21 @@ describe("Transport reconnect policy", () => {
       expect(showInGameConfirm.mock.calls[0][0]).toBe(
         `error_modal.connection_refused {"reason":"${reason}"}`,
       );
+      expect(broadcastFreshUserMe).not.toHaveBeenCalled();
+    });
+
+    it("re-reads the account when a warning refuses the join, and only then", () => {
+      broadcastFreshUserMe.mockClear();
+      FakeWebSocket.script = rejectAfter(
+        50,
+        CloseCode.WarningPending,
+        CloseReason.WarningPending,
+      );
+      connect();
+      vi.advanceTimersByTime(120_000);
+      expect(FakeWebSocket.instances).toHaveLength(1);
+      expect(showInGameConfirm).toHaveBeenCalledOnce();
+      expect(broadcastFreshUserMe).toHaveBeenCalledOnce();
     });
 
     it.each([
@@ -559,6 +582,16 @@ describe("Transport reconnect policy", () => {
 
       expect(FakeWebSocket.instances).toHaveLength(2);
       expect(showInGameConfirm).not.toHaveBeenCalled();
+    });
+
+    it("tells the server leaveGame is a leave, not a dropped connection", () => {
+      FakeWebSocket.script = acceptAfter(50);
+      connect();
+      vi.advanceTimersByTime(60);
+      transport.leaveGame();
+
+      expect(FakeWebSocket.instances).toHaveLength(1);
+      expect(FakeWebSocket.instances[0].clientCloseCode).toBe(CloseCode.Left);
     });
 
     it("preserves FIFO intent ordering across connection and does not send intents before handshake", async () => {

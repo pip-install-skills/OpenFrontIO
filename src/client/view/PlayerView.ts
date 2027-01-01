@@ -1,9 +1,4 @@
-import { Colord, colord } from "colord";
-import { base64url } from "jose";
-import { ColorPalette } from "../../core/CosmeticSchemas";
-import { PatternDecoder } from "../../core/PatternDecoder";
-import { ClientID, PlayerCosmetics } from "../../core/Schemas";
-import { createRandomName } from "../../core/Util";
+import { TileRef } from "@openfront/engine-api/game/GameMap";
 import {
   BuildableUnit,
   Cell,
@@ -19,19 +14,29 @@ import {
   Team,
   Tick,
   UnitType,
-} from "../../core/game/Game";
-import { TileRef } from "../../core/game/GameMap";
-import { applyStateUpdate } from "../../core/game/GameUpdateUtils";
+} from "@openfront/engine-api/game/GameTypes";
 import {
   AllianceView,
   AttackUpdate,
   PlayerUpdate,
-} from "../../core/game/GameUpdates";
-import { UserSettings } from "../../core/game/UserSettings";
+} from "@openfront/engine-api/game/GameUpdates";
+import { PlayerLike } from "@openfront/engine-api/game/ReadViews";
+import { ClientID } from "@openfront/engine-api/Schemas";
+import { PatternDecoder } from "@openfront/shared/PatternDecoder";
+import { createRandomName } from "@openfront/shared/SharedUtil";
+import type { StaffRole } from "@openfront/shared/StaffTag";
+import { PlayerCosmetics } from "@openfront/shared/WireSchemas";
+import { Colord, colord } from "colord";
+import { base64url } from "jose";
+import { staffTagText } from "../components/StaffTag";
 import { PlayerState, PlayerStatic, PlayerTypeEnum } from "../render/types";
 import { themeProvider } from "../theme/ThemeProvider";
+import { UserSettings } from "../UserSettings";
 import { type CosmeticOwner, visibleCosmetics } from "./CosmeticVisibility";
+import { playerStateFromUpdate, playerStaticFromUpdate } from "./EntityState";
 import { GameView } from "./GameView";
+import { resolvePlayerColors } from "./PlayerColors";
+import { applyStateUpdate } from "./PlayerStateUpdate";
 import { UnitView } from "./UnitView";
 
 const userSettings: UserSettings = new UserSettings();
@@ -40,76 +45,7 @@ const FRIENDLY_TINT_TARGET = { r: 0, g: 255, b: 0, a: 1 };
 const EMBARGO_TINT_TARGET = { r: 255, g: 0, b: 0, a: 1 };
 const BORDER_TINT_RATIO = 0.35;
 
-function gamePlayerTypeToEnum(t: PlayerType): PlayerTypeEnum {
-  switch (t) {
-    case PlayerType.Human:
-      return PlayerTypeEnum.Human;
-    case PlayerType.Bot:
-      return PlayerTypeEnum.Bot;
-    case PlayerType.Nation:
-      return PlayerTypeEnum.Nation;
-    default:
-      return PlayerTypeEnum.Bot;
-  }
-}
-
-// First-emission updates from the engine always include every field; these
-// builders assert non-null for that contract. Subsequent diffs are partial
-// and flow through applyStateUpdate() below.
-function staticFromUpdate(pu: PlayerUpdate): PlayerStatic {
-  return {
-    smallID: pu.smallID!,
-    id: pu.id,
-    name: pu.name!,
-    displayName: pu.displayName!,
-    clanTag: pu.clanTag ?? null,
-    clientID: pu.clientID ?? null,
-    playerType: gamePlayerTypeToEnum(pu.playerType!),
-    team: pu.team ?? null,
-    isLobbyCreator: pu.isLobbyCreator!,
-  };
-}
-
-function stateFromUpdate(pu: PlayerUpdate): PlayerState {
-  // embargoes: Set<PlayerID strings> on the wire, but the renderer stores
-  // smallIDs (numbers). GameView fills these in via setEmbargoes() because
-  // it has the PlayerID → smallID lookup table.
-  return {
-    smallID: pu.smallID!,
-    isAlive: pu.isAlive!,
-    isDisconnected: pu.isDisconnected!,
-    killedBy: pu.killedBy ?? null,
-    deathPosition: pu.deathPosition ?? null,
-    tilesOwned: pu.tilesOwned!,
-    gold: Number(pu.gold!),
-    tradeGold: Number(pu.tradeGold ?? 0n),
-    trainGold: Number(pu.trainGold ?? 0n),
-    piracyGold: Number(pu.piracyGold ?? 0n),
-    goldEarned: Number(pu.goldEarned ?? 0n),
-    troops: pu.troops!,
-    isTraitor: pu.isTraitor!,
-    traitorRemainingTicks: Math.max(0, pu.traitorRemainingTicks ?? 0),
-    inDoomsdayClock: pu.inDoomsdayClock ?? false,
-    isDecaying: pu.isDecaying ?? false,
-    markedDoomsdayClockTick: pu.markedDoomsdayClockTick ?? -1,
-    betrayals: pu.betrayals!,
-    hasSpawned: pu.hasSpawned!,
-    spawnTile: pu.spawnTile,
-    lastDeleteUnitTick: pu.lastDeleteUnitTick!,
-    allies: pu.allies!.slice(),
-    embargoes: [],
-    targets: pu.targets!.slice(),
-    outgoingAttacks: pu.outgoingAttacks!,
-    incomingAttacks: pu.incomingAttacks!,
-    outgoingAllianceRequests: pu.outgoingAllianceRequests!.slice(),
-    alliances: pu.alliances!,
-    // Respect the client-side "Disable emojis" setting: when off, never surface
-    // emoji data to any renderer/overlay that reads this shared state (#4430).
-    outgoingEmojis: userSettings.emojis() ? pu.outgoingEmojis! : [],
-  };
-}
-
-export class PlayerView {
+export class PlayerView implements PlayerLike {
   public anonymousName: string | null = null;
   private decoder?: PatternDecoder;
 
@@ -119,6 +55,8 @@ export class PlayerView {
   public static: PlayerStatic;
   /** The equipped cosmetics this client draws. */
   public cosmetics!: PlayerCosmetics;
+  /** The equipped pattern as this player draws it (see teamPattern). */
+  public drawnPattern: PlayerCosmetics["pattern"];
 
   // Assigned via computeColors() in the constructor; re-assignable on theme change.
   private _territoryColor!: Colord;
@@ -143,10 +81,15 @@ export class PlayerView {
     /** Everything the player has equipped, before visibility settings. */
     public readonly equippedCosmetics: PlayerCosmetics,
   ) {
-    this.state = stateFromUpdate(data);
-    this.static = staticFromUpdate(data);
+    this.state = playerStateFromUpdate(data);
+    // Respect the client-side "Disable emojis" setting: when off, never surface
+    // emoji data to any renderer/overlay that reads this shared state (#4430).
+    if (!userSettings.emojis()) {
+      this.state.outgoingEmojis = [];
+    }
+    this.static = playerStaticFromUpdate(data);
 
-    // First emission always carries name + playerType (see staticFromUpdate).
+    // First emission always carries name + playerType (see playerStaticFromUpdate).
     if (data.clientID === game.myClientID()) {
       this.anonymousName = data.name!;
     } else {
@@ -169,7 +112,7 @@ export class PlayerView {
     );
     this.computeColors();
 
-    const pattern = this.cosmetics.pattern;
+    const pattern = this.drawnPattern;
     this.decoder =
       pattern === undefined
         ? undefined
@@ -195,45 +138,22 @@ export class PlayerView {
   private computeColors(): void {
     const theme = themeProvider.current();
 
-    const defaultTerritoryColor = theme.territoryColor(this);
-    const defaultBorderColor = theme.borderColor(defaultTerritoryColor);
-
-    const pattern = this.cosmetics.pattern;
-    if (pattern) {
-      pattern.colorPalette ??= {
-        name: "",
-        primaryColor: defaultTerritoryColor.toHex(),
-        secondaryColor: defaultBorderColor.toHex(),
-      } satisfies ColorPalette;
-    }
-
-    if (this.team() === null) {
-      this._territoryColor = colord(
-        this.cosmetics.color?.color ??
-          pattern?.colorPalette?.primaryColor ??
-          defaultTerritoryColor.toHex(),
-      );
-    } else {
-      this._territoryColor = defaultTerritoryColor;
-    }
-
-    this._structureColors = theme.structureColors(this._territoryColor);
-
-    const maybeFocusedBorderColor =
-      this.game.myClientID() === this.static.clientID
-        ? theme.focusedBorderColor()
-        : defaultBorderColor;
-
-    this._borderColor = new Colord(
-      pattern?.colorPalette?.secondaryColor ??
-        this.cosmetics.color?.color ??
-        maybeFocusedBorderColor.toHex(),
+    const colors = resolvePlayerColors(
+      theme,
+      theme.territoryColor(this),
+      this.cosmetics,
+      this.team(),
+      this.game.myClientID() === this.static.clientID,
     );
+    this.drawnPattern = colors.pattern;
+    this._territoryColor = colors.territory;
+    this._borderColor = colors.border;
+    this._structureColors = theme.structureColors(this._territoryColor);
 
     // Rail color (only used for the local player's rails): white for
     // visibility, flipped to black when the territory is too light for white
     // to read against it. Patterns paint both colors, so average them.
-    const railBackdropBrightness = pattern
+    const railBackdropBrightness = this.drawnPattern
       ? (this._territoryColor.brightness() + this._borderColor.brightness()) / 2
       : this._territoryColor.brightness();
     this._railColor =
@@ -415,12 +335,14 @@ export class PlayerView {
   async buildables(
     tile?: TileRef,
     units?: readonly PlayerBuildableUnitType[],
+    includeBuildPreview = false,
   ): Promise<BuildableUnit[]> {
     return this.game.worker.playerBuildables(
       this.id(),
       tile && this.game.x(tile),
       tile && this.game.y(tile),
       units,
+      includeBuildPreview,
     );
   }
 
@@ -475,10 +397,30 @@ export class PlayerView {
       ? this.anonymousName
       : this.static.name;
   }
+  /**
+   * The name as shown: `[CLAN] name`, or `[STAFF TAG] name` for staff (the
+   * staff tag takes the clan tag's place on screen; clanTag() stays the real
+   * clan for grouping).
+   */
   displayName(): string {
-    return this.anonymousName !== null && userSettings.anonymousNames()
-      ? this.anonymousName
-      : this.static.displayName;
+    if (this.anonymousName !== null && userSettings.anonymousNames()) {
+      return this.anonymousName;
+    }
+    const staff = this.staffRole();
+    return staff === null
+      ? this.static.displayName
+      : `${staffTagText(staff)} ${this.static.name}`;
+  }
+  /**
+   * The staff role shown as this player's staff tag, or null: not staff, the
+   * tag is hidden, or anonymous names hide this player (like clanTag()).
+   * Display only.
+   */
+  staffRole(): StaffRole | null {
+    if (this.anonymousName !== null && userSettings.anonymousNames()) {
+      return null;
+    }
+    return this.cosmetics.staff ?? null;
   }
   clanTag(): string | null {
     return this.anonymousName !== null && userSettings.anonymousNames()

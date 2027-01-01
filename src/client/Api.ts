@@ -1,14 +1,21 @@
-import newsItemsFallback from "resources/news.json";
-import streamsFallback from "resources/streams.json";
-import { z } from "zod";
-import type { NewsItem, StreamsFeed } from "../core/ApiSchemas";
+import type {
+  NewsItem,
+  NotAvailableCode,
+  StorePlacement,
+  StreamsFeed,
+} from "@openfront/shared/ApiSchemas";
 import {
   ClaimAllRewardsResponse,
   ClaimAllRewardsResponseSchema,
+  ClaimRewardHeldResponseSchema,
   ClaimRewardResponse,
   ClaimRewardResponseSchema,
   GetMyTribeNamesResponse,
   GetMyTribeNamesResponseSchema,
+  GoogleFinalizeResponseSchema,
+  IdentityTokenAudiencesResponseSchema,
+  IdentityTokenResponse,
+  IdentityTokenResponseSchema,
   NewsItemSchema,
   PaymentsCheckoutResponse,
   PaymentsCheckoutResponseSchema,
@@ -27,39 +34,68 @@ import {
   PublicCreatorSchema,
   PublicPlayerGamesResponse,
   PublicPlayerGamesResponseSchema,
+  ColourSetOffer,
+  ColourSetOffersResponseSchema,
   PurchasePackResponse,
   PurchasePackResponseSchema,
   PutCreatorResponseSchema,
   PutUsernameResponse,
   PutUsernameResponseSchema,
+  FfaRankLeaderboardResponse,
+  FfaRankLeaderboardResponseSchema,
+  FfaAllRanksLeaderboardResponse,
+  FfaAllRanksLeaderboardResponseSchema,
+  FfaRankPositionResponseSchema,
   RankedLeaderboardResponse,
   RankedLeaderboardResponseSchema,
+  SeasonStandingsResponse,
+  SeasonStandingsResponseSchema,
   SteamFinalizeResponseSchema,
   SteamOrderResolution,
   StreamsFeedSchema,
+  JingleJamFeed,
+  JingleJamFeedSchema,
+  NotAvailableRefusalSchema,
   TribeLeaderboardResponse,
   TribeLeaderboardResponseSchema,
   TribeStatsResponse,
   TribeStatsResponseSchema,
   UserMeResponse,
   UserMeResponseSchema,
-} from "../core/ApiSchemas";
+  StaffTagResponseSchema,
+  VisibilityResponseSchema,
+} from "@openfront/shared/ApiSchemas";
 import {
   AnalyticsRecord,
   ArchivedAnalyticsRecordSchema,
   GameInfo,
-} from "../core/Schemas";
-import { UserSettings } from "../core/game/UserSettings";
+} from "@openfront/shared/WireSchemas";
+import jingleJamFallback from "resources/jinglejam.json";
+import newsItemsFallback from "resources/news.json";
+import streamsFallback from "resources/streams.json";
+import { z } from "zod";
 import { getApiBase, getAudience } from "./ApiBase";
 import {
   getAuthHeader,
   getPlayToken,
+  isOtherSession,
   isSessionActive,
   logOut,
+  rememberPublicId,
+  sessionSubOf,
   userAuth,
 } from "./Auth";
 import { ClientEnv } from "./ClientEnv";
+import type { CardItemType } from "./components/card/CardItems";
 import { ensureServerList } from "./ServerList";
+import { withClientPlatform } from "./tracking/Analytics";
+import {
+  currencyOf,
+  endFromCurrencyResult,
+  trackCheckout,
+} from "./tracking/CheckoutTracking";
+import { storeItemKey } from "./tracking/StoreTracking";
+import { UserSettings } from "./UserSettings";
 
 export async function fetchPlayerById(
   playerId: string,
@@ -210,17 +246,27 @@ function isAbortError(e: unknown): boolean {
  *
  * `aborted` distinguishes the one failure that concluded nothing about the
  * account (a deadline we imposed ourselves) from every other falsy answer,
- * which is a conclusion. Only getUserMe acts on it; see the un-caching rule
+ * which is a conclusion. `sessionGone` says the session whose token it was
+ * fetched with isn't the current one by the time it landed: whatever it says
+ * is about the old account. `sub` is the session it was fetched for (none
+ * when signed out). Only getUserMe acts on these; see the un-caching rule
  * there.
  */
-async function requestUserMe(): Promise<{
+async function requestUserMe(onSub?: (sub: string) => void): Promise<{
   profile: UserMeResponse | false;
   aborted: boolean;
+  sessionGone?: boolean;
+  sub?: string;
 }> {
+  // Known once the token is read, so a failure after that (a body that
+  // can't be read) still says whether its session has gone.
+  let sub: string | undefined;
   try {
     const userAuthResult = await userAuth();
     if (!userAuthResult) return { profile: false, aborted: false };
     const { jwt, claims } = userAuthResult;
+    sub = claims.sub;
+    onSub?.(sub);
 
     // Get the user object. Bounded like the other auth calls (see
     // Auth.ts doSteamLogin) because getUserMe memoises the promise around
@@ -241,41 +287,69 @@ async function requestUserMe(): Promise<{
       // below. logOut() POSTs /auth/logout with credentials, revoking
       // whatever refresh cookie is live *now*, so a 401 that merely reports
       // the death of a session already replaced (sign-out then sign-in while
-      // this was in flight, which the post-game poll made reachable) would
-      // end the session that replaced it, signing out the player who just
-      // signed in. A 401 for the session that is still current is a genuine
-      // conclusion about it and still ends it.
+      // this was in flight) would end the session that replaced it, signing
+      // out the player who just signed in. A 401 for the session that is
+      // still current is a genuine conclusion about it and still ends it.
       //
       // Clearing the session announces itself (see clearLocalSession), so
       // consumers holding account state don't mistake this for the
       // transient failure the `false` below also represents.
       if (isSessionActive(claims.sub)) {
         await logOut();
+        return { profile: false, aborted: false, sub };
       }
-      return { profile: false, aborted: false };
+      return { profile: false, aborted: false, sessionGone: true, sub };
     }
-    if (response.status !== 200) return { profile: false, aborted: false };
+    const sessionGone = !isSessionActive(claims.sub);
+    if (response.status !== 200) {
+      return { profile: false, aborted: false, sessionGone, sub };
+    }
     const body = await response.json();
     const result = UserMeResponseSchema.safeParse(body);
     if (!result.success) {
       const error = z.prettifyError(result.error);
       console.error("Invalid response", error);
-      return { profile: false, aborted: false };
+      return { profile: false, aborted: false, sessionGone, sub };
     }
     // Activate this player's cosmetic selections (and adopt any made while
     // logged out) before the profile is handed to callers — but not if the
     // session changed (logout, account switch) while the request was in
     // flight: a stale response must not reactivate the old player's scope.
     if (isSessionActive(claims.sub)) {
-      UserSettings.setPlayerId(result.data.player.publicId);
+      const publicId = result.data.player.publicId;
+      rememberPublicId(claims.sub, publicId);
+      UserSettings.setPlayerId(publicId);
+      return { profile: result.data, aborted: false, sub };
     }
-    return { profile: result.data, aborted: false };
+    return { profile: result.data, aborted: false, sessionGone: true, sub };
   } catch (e) {
-    return { profile: false, aborted: isAbortError(e) };
+    // A body that couldn't be read (or a network error) after the session
+    // went is the old session's answer too.
+    const sessionGone = sub !== undefined && !isSessionActive(sub);
+    return { profile: false, aborted: isAbortError(e), sessionGone, sub };
   }
 }
 
+// The session the cached /users/@me is for (none: signed out, or its token
+// not read yet), recorded as soon as its token is in hand, so a request
+// still in flight is checked too. A token refresh can install another
+// account without a session event, so a hit is checked against it.
+let __userMeSub: string | undefined;
+
 export async function getUserMe(): Promise<UserMeResponse | false> {
+  // Cached for a session that isn't the current one any more (a silent
+  // refresh into another account): that account's profile, not this one's.
+  // No session for now (a refresh that failed) isn't another account: the
+  // profile stays, rather than being swapped for a "signed out" that would
+  // then stay cached past the recovery.
+  if (
+    __userMe !== null &&
+    __userMeSub !== undefined &&
+    isOtherSession(__userMeSub)
+  ) {
+    __userMe = null;
+    __userMeSub = undefined;
+  }
   if (__userMe !== null) {
     return __userMe;
   }
@@ -284,7 +358,12 @@ export async function getUserMe(): Promise<UserMeResponse | false> {
   // always before any await inside can resume.
   const attempt: { request?: Promise<UserMeResponse | false> } = {};
   attempt.request = (async () => {
-    const { profile, aborted } = await requestUserMe();
+    const { profile, aborted, sessionGone, sub } = await requestUserMe(
+      (sub) => {
+        if (__userMe === attempt.request) __userMeSub = sub;
+      },
+    );
+    if (__userMe === attempt.request) __userMeSub = sub;
     // Un-cache a timeout, and ONLY a timeout. Every other falsy answer is
     // a conclusion about the account — signed out, a 401, a rejected token
     // — and stays remembered; re-deriving those would put an /auth/refresh
@@ -301,41 +380,32 @@ export async function getUserMe(): Promise<UserMeResponse | false> {
     // before the promise resolves, so a caller awaiting it cannot observe
     // the timed-out answer still cached. attempt.request is always set by
     // now — this line can only be reached after an await.
-    if (aborted && __userMe === attempt.request) {
+    //
+    // Likewise one fetched for a session that's gone by the time it landed
+    // (signed out, or a portal switch to another account while it was in
+    // flight): it's the old account's answer, and cached it would be the
+    // next session's getUserMe(). Its own caller still gets it.
+    if ((aborted || sessionGone) && __userMe === attempt.request) {
       __userMe = null;
     }
     return profile;
   })();
   __userMe = attempt.request;
+  __userMeSub = undefined;
   return attempt.request;
-}
-
-/**
- * Fetch /users/@me without reading OR disturbing the memoised copy.
- *
- * For the caller that needs an answer newer than the session's shared
- * profile — today, the post-game achievements poll, which runs after every
- * game. invalidateUserMe() + getUserMe() would do the same job while the
- * network is healthy, but a refetch that comes back falsy for any reason
- * other than a timeout is then memoised as `false` in the profile's place,
- * and every later consumer in the session — account nav, cosmetics, store,
- * the multiplayer join path — reads the player as signed out until they
- * reload the page. One 500 after one game should not cost the session its
- * account.
- *
- * So a refresh never reads or populates the shared memo: the caller gets the
- * fresh profile on success, and on failure the cache still holds exactly what
- * it held before — a stale or falsy value cannot be cached. A 401 still clears
- * it, but via the normal sign-out path, which is correct. The memo staying one
- * game stale is the pre-existing state of affairs and strictly better than the
- * alternative.
- */
-export async function fetchUserMeUncached(): Promise<UserMeResponse | false> {
-  return (await requestUserMe()).profile;
 }
 
 export function invalidateUserMe() {
   __userMe = null;
+}
+
+/**
+ * The profile as it is now, for a caller that needs it fresh but must not
+ * disturb everyone else's copy: getUserMe's cache is left as it was whatever
+ * this answers, so a failed request can never stand in for a good profile.
+ */
+export async function fetchUserMeUncached(): Promise<UserMeResponse | false> {
+  return (await requestUserMe()).profile;
 }
 
 export type DeleteAccountResult =
@@ -428,6 +498,200 @@ export async function setMarketingConsent(
   } catch (e) {
     console.error("setMarketingConsent: request failed", e);
     return false;
+  }
+}
+
+export type SetVisibilityResult =
+  // 200: the stored setting, as the server echoes it.
+  | { ok: true; hidden: boolean }
+  // 401: the session is gone; logOut() has already run.
+  | { ok: false; code: "logged_out" }
+  // Anything else (400, 429, 5xx, network, unreadable body): nothing to act on
+  // beyond "try again".
+  | { ok: false; code: "failed" };
+
+// PUT /users/@me/<setting> { hidden }: the one write path behind every privacy
+// toggle, so each setter differs only in its endpoint. Idempotent: the body is
+// the desired state. Invalidates the cached /users/@me on success so the next
+// read reflects it.
+async function putVisibility(
+  setting: "level_visibility" | "search_visibility",
+  hidden: boolean,
+): Promise<SetVisibilityResult> {
+  try {
+    const response = await fetch(`${getApiBase()}/users/@me/${setting}`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: await getAuthHeader(),
+      },
+      body: JSON.stringify({ hidden }),
+    });
+    if (response.status === 401) {
+      await logOut();
+      return { ok: false, code: "logged_out" };
+    }
+    if (!response.ok) {
+      console.error(
+        `PUT ${setting}: request failed`,
+        response.status,
+        response.statusText,
+      );
+      return { ok: false, code: "failed" };
+    }
+    const parsed = VisibilityResponseSchema.safeParse(await response.json());
+    if (!parsed.success) {
+      console.error(`PUT ${setting}: Zod validation failed`, parsed.error);
+      return { ok: false, code: "failed" };
+    }
+    invalidateUserMe();
+    return { ok: true, hidden: parsed.data.hidden };
+  } catch (e) {
+    console.error(`PUT ${setting}: request failed`, e);
+    return { ok: false, code: "failed" };
+  }
+}
+
+export type SetStaffTagResult =
+  | { ok: true; showStaffTag: boolean }
+  | { ok: false; code: "logged_out" }
+  // The account changed before the request went out (stillWanted false).
+  | { ok: false; code: "cancelled" }
+  // Not saved, or not known to be. `refused`: the API answered 4xx, so it
+  // certainly wasn't stored. Without it (a timeout, a network error, a 5xx
+  // or an unreadable answer) it may have been.
+  | { ok: false; code: "failed"; refused?: true };
+
+// How long a staff tag save may take before it counts as failed.
+export const STAFF_TAG_SAVE_TIMEOUT_MS = 10_000;
+
+// PUT /users/@me/staff_tag { show }: "Show staff tag", staff only (403 for
+// anyone else). Idempotent: the body is the desired state. Invalidates the
+// cached /users/@me on success; the game server reads the new value at the
+// next join.
+//
+// `stillWanted` is asked once the bearer token is in hand, just before the
+// PUT, and again on a 401, as saveCardLoadout does: reading the token can
+// wait on a refresh, and a sign-out or another account's sign-in meanwhile
+// must neither get this choice nor be signed out by this request's 401.
+export async function setStaffTagVisibility(
+  show: boolean,
+  stillWanted: () => boolean = () => true,
+): Promise<SetStaffTagResult> {
+  try {
+    const authorization = await getAuthHeader();
+    if (!stillWanted()) return { ok: false, code: "cancelled" };
+    const response = await fetch(`${getApiBase()}/users/@me/staff_tag`, {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: authorization,
+      },
+      body: JSON.stringify({ show }),
+      // A save that never answers would hold up every later one (they run
+      // one at a time, StaffTagSave.ts): give up and count it as failed.
+      signal: AbortSignal.timeout(STAFF_TAG_SAVE_TIMEOUT_MS),
+    });
+    if (response.status === 401) {
+      if (!stillWanted()) return { ok: false, code: "cancelled" };
+      await logOut();
+      return { ok: false, code: "logged_out" };
+    }
+    if (!response.ok) {
+      console.error(
+        "PUT staff_tag: request failed",
+        response.status,
+        response.statusText,
+      );
+      return response.status >= 400 && response.status < 500
+        ? { ok: false, code: "failed", refused: true }
+        : { ok: false, code: "failed" };
+    }
+    const parsed = StaffTagResponseSchema.safeParse(await response.json());
+    if (!parsed.success) {
+      console.error("PUT staff_tag: Zod validation failed", parsed.error);
+      return { ok: false, code: "failed" };
+    }
+    invalidateUserMe();
+    return { ok: true, showStaffTag: parsed.data.showStaffTag };
+  } catch (e) {
+    console.error("PUT staff_tag: request failed", e);
+    return { ok: false, code: "failed" };
+  }
+}
+
+// "Hide my level".
+export function setLevelVisibility(
+  hidden: boolean,
+): Promise<SetVisibilityResult> {
+  return putVisibility("level_visibility", hidden);
+}
+
+// "Keep my profile out of search engines" (the public profile page is served
+// noindex).
+export function setSearchVisibility(
+  hidden: boolean,
+): Promise<SetVisibilityResult> {
+  return putVisibility("search_visibility", hidden);
+}
+
+// The sites a player can generate an identity token for. Fails closed: any
+// error lands on an empty list, which hides the account-settings card.
+export async function getIdentityTokenAudiences(): Promise<string[]> {
+  const { audiences } = await getServedConfig(
+    "public/identity_token/audiences",
+    IdentityTokenAudiencesResponseSchema,
+    { audiences: [] },
+  );
+  return audiences;
+}
+
+export type IdentityTokenResult =
+  | { ok: true; data: IdentityTokenResponse }
+  // 401: the session is gone.
+  | { ok: false; code: "logged_out" }
+  // 429: more than 10 requests/min from this IP.
+  | { ok: false; code: "rate_limited" }
+  | { ok: false; code: "failed" };
+
+// POST /users/@me/identity_token — mint a 10-minute token proving which
+// account the player owns, valid only on `audience`. Nothing is stored
+// server-side and callers must not cache it: mint a fresh one per request.
+export async function createIdentityToken(
+  audience: string,
+): Promise<IdentityTokenResult> {
+  try {
+    const response = await fetch(`${getApiBase()}/users/@me/identity_token`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: await getAuthHeader(),
+      },
+      body: JSON.stringify({ audience }),
+    });
+    if (response.status === 401) {
+      return { ok: false, code: "logged_out" };
+    }
+    if (response.status === 429) {
+      return { ok: false, code: "rate_limited" };
+    }
+    if (!response.ok) {
+      console.error(
+        "createIdentityToken: request failed",
+        response.status,
+        response.statusText,
+      );
+      return { ok: false, code: "failed" };
+    }
+    const parsed = IdentityTokenResponseSchema.safeParse(await response.json());
+    if (!parsed.success) {
+      console.error("createIdentityToken: invalid response", parsed.error);
+      return { ok: false, code: "failed" };
+    }
+    return { ok: true, data: parsed.data };
+  } catch (e) {
+    console.error("createIdentityToken: request failed", e);
+    return { ok: false, code: "failed" };
   }
 }
 
@@ -976,14 +1240,17 @@ export async function purchaseTribeName(
   name: string,
 ): Promise<PurchaseTribeNameResult> {
   try {
-    const response = await fetch(`${getApiBase()}/users/@me/tribe_names`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: await getAuthHeader(),
+    const response = await fetch(
+      withClientPlatform(`${getApiBase()}/users/@me/tribe_names`),
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: await getAuthHeader(),
+        },
+        body: JSON.stringify({ name }),
       },
-      body: JSON.stringify({ name }),
-    });
+    );
     if (response.status === 401) {
       await logOut();
       return { ok: false, code: "failed" };
@@ -1073,7 +1340,9 @@ export async function boostTribeName(
 ): Promise<BoostTribeNameResult> {
   try {
     const response = await fetch(
-      `${getApiBase()}/users/@me/tribe_names/${encodeURIComponent(id)}/boosts`,
+      withClientPlatform(
+        `${getApiBase()}/users/@me/tribe_names/${encodeURIComponent(id)}/boosts`,
+      ),
       {
         method: "POST",
         headers: {
@@ -1175,7 +1444,9 @@ export async function fetchTribeStats(
 }
 
 export type PurchaseWithCurrencyResult =
-  | { ok: true }
+  // `amount` is what was charged, when the response says so. It differs from
+  // the price the store showed when a sale started or ended in between.
+  | { ok: true; amount?: number }
   // 400 "Insufficient balance": the balance moved since the client's
   // pre-check. Nothing charged.
   | { ok: false; code: "insufficient_balance" }
@@ -1189,32 +1460,157 @@ export type PurchaseWithCurrencyResult =
   // and refetch. Nothing charged. No payload: unlike the pack's 409 the body
   // carries no item list, only {error, message}.
   | { ok: false; code: "already_owned" }
+  // 409 price_changed: the server would charge more than `expectedAmount`,
+  // the price the store showed (a stale catalog, or a store experiment that
+  // stopped since). Nothing charged. `amount` is the price now, when given.
+  | { ok: false; code: "price_changed"; amount?: number }
+  // 409 not_available: the item can't be bought right now (see
+  // notAvailableRefusal). Nothing charged.
+  | NotAvailableResult
+  // `stillWanted` said no: the account changed, so nothing was sent (or a
+  // 401 came back for a token that's no longer the session's).
+  | { ok: false; code: "cancelled" }
   | { ok: false; code: "failed" };
+
+/**
+ * What a purchase tells the server about the price it showed: the server
+ * refuses with 409 price_changed rather than charge more than
+ * `expectedAmount`. `platform` is the storefront (store experiments never
+ * apply on Steam).
+ */
+export interface PurchasePriceCheck {
+  expectedAmount?: number;
+  platform?: "web" | "crazygames" | "steam";
+}
+
+function priceCheckFields(check: PurchasePriceCheck | undefined): object {
+  if (check === undefined) return {};
+  return {
+    ...(check.expectedAmount !== undefined &&
+    Number.isSafeInteger(check.expectedAmount) &&
+    check.expectedAmount >= 0
+      ? { expectedAmount: check.expectedAmount }
+      : {}),
+    ...(check.platform !== undefined ? { platform: check.platform } : {}),
+  };
+}
+
+/**
+ * A 409 body's price_changed refusal, or null for any other 409. Only the
+ * two fields are read, and nothing of the body is logged.
+ */
+function priceChangedRefusal(
+  body: unknown,
+): { ok: false; code: "price_changed"; amount?: number } | null {
+  const fields = (body ?? {}) as { reason?: unknown; amount?: unknown };
+  if (fields.reason !== "price_changed") return null;
+  const raw = fields.amount;
+  const amount = Number(raw);
+  return {
+    ok: false,
+    code: "price_changed",
+    ...((typeof raw === "string" || typeof raw === "number") &&
+    Number.isFinite(amount)
+      ? { amount }
+      : {}),
+  };
+}
+
+/**
+ * A purchase the shop refused because the item can't be bought right now
+ * (409 not_available): rotated out of the weekly swap, retired, past its
+ * season or limited window, or before it. `refusal` is the server's code,
+ * which picks the message (notAvailableMessage in Cosmetics.ts).
+ */
+export type NotAvailableResult = {
+  ok: false;
+  code: "not_available";
+  refusal: NotAvailableCode;
+};
+
+/**
+ * A 409 body's not_available refusal, or null for any other 409. Read before
+ * the price-change and already-owned answers; only the code is kept, and
+ * nothing of the body is logged. A refusal without a code still counts (its
+ * message is the generic "has left the store").
+ */
+export function notAvailableRefusal(body: unknown): NotAvailableResult | null {
+  const parsed = NotAvailableRefusalSchema.safeParse(body);
+  if (!parsed.success) return null;
+  return { ok: false, code: "not_available", refusal: parsed.data.code ?? "" };
+}
 
 // POST /shop/purchase — buy a single cosmetic for hard or soft currency. The
 // only spend path that takes soft currency. Any error means no debit and no
 // grant. Callers invalidate the cached /users/@me on success.
 export async function purchaseWithCurrency(
-  cosmeticType: "pattern" | "skin" | "flag" | "crown" | "effect",
+  cosmeticType: "pattern" | "skin" | "flag" | "crown" | "effect" | CardItemType,
   cosmeticName: string,
   currencyType: "hard" | "soft",
   colorPaletteName?: string,
+  placement?: StorePlacement,
+  priceCheck?: PurchasePriceCheck,
+  stillWanted: () => boolean = () => true,
+  // The item's catalog key, for analytics. An effect's is
+  // `effect:<type>:<name>`, which its type and name alone don't give.
+  itemKey = `${cosmeticType}:${cosmeticName}`,
+): Promise<PurchaseWithCurrencyResult> {
+  // A palette is tracked under its pattern, as the store's cards are.
+  const end = trackCheckout({
+    item: storeItemKey(itemKey),
+    placement,
+    price: priceCheck?.expectedAmount,
+    currency: currencyOf(currencyType),
+  });
+  const result = await sendCurrencyPurchase(
+    cosmeticType,
+    cosmeticName,
+    currencyType,
+    colorPaletteName,
+    placement,
+    priceCheck,
+    stillWanted,
+  );
+  endFromCurrencyResult(end, result);
+  return result;
+}
+
+async function sendCurrencyPurchase(
+  cosmeticType: "pattern" | "skin" | "flag" | "crown" | "effect" | CardItemType,
+  cosmeticName: string,
+  currencyType: "hard" | "soft",
+  colorPaletteName: string | undefined,
+  placement: StorePlacement | undefined,
+  priceCheck: PurchasePriceCheck | undefined,
+  stillWanted: () => boolean,
 ): Promise<PurchaseWithCurrencyResult> {
   try {
-    const response = await fetch(`${getApiBase()}/shop/purchase`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: await getAuthHeader(),
+    // Asked once the token is in hand, as saveCardLoadout does: reading it
+    // can refresh the JWT, and the refresh can pick up another tab's sign-in.
+    const authorization = await getAuthHeader();
+    if (!stillWanted()) return { ok: false, code: "cancelled" };
+    const response = await fetch(
+      withClientPlatform(`${getApiBase()}/shop/purchase`),
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: authorization,
+        },
+        body: JSON.stringify({
+          cosmeticType,
+          cosmeticName,
+          currencyType,
+          colorPaletteName,
+          ...(placement ? { placement } : {}),
+          ...priceCheckFields(priceCheck),
+        }),
       },
-      body: JSON.stringify({
-        cosmeticType,
-        cosmeticName,
-        currencyType,
-        colorPaletteName,
-      }),
-    });
+    );
     if (response.status === 401) {
+      // A 401 for a token that's no longer the session's says nothing about
+      // the session now, so it mustn't end it.
+      if (!stillWanted()) return { ok: false, code: "cancelled" };
       await logOut();
       return { ok: false, code: "failed" };
     }
@@ -1232,10 +1628,17 @@ export async function purchaseWithCurrency(
       return { ok: false, code: "failed" };
     }
     if (response.status === 409) {
-      // The body is deliberately not read: it carries no item list, so there
-      // is nothing to extract, and not touching it is the cheapest way to
-      // keep a server body away from a log line.
-      return { ok: false, code: "already_owned" };
+      // Read only for the not-available and price-change refusals; the
+      // "Already owned" body carries no item list, and nothing of any of
+      // them reaches a log line.
+      const body = await response.json().catch(() => null);
+      return (
+        notAvailableRefusal(body) ??
+        priceChangedRefusal(body) ?? {
+          ok: false,
+          code: "already_owned",
+        }
+      );
     }
     if (!response.ok) {
       console.error(
@@ -1245,9 +1648,184 @@ export async function purchaseWithCurrency(
       );
       return { ok: false, code: "failed" };
     }
-    return { ok: true };
+    // The purchase went through: an unreadable body only loses the amount.
+    const body = await response.json().catch(() => null);
+    const amount = Number(body?.amount);
+    return {
+      ok: true,
+      amount:
+        typeof body?.amount === "string" && Number.isFinite(amount)
+          ? amount
+          : undefined,
+    };
   } catch (e) {
     console.error("purchaseWithCurrency: request failed", e);
+    return { ok: false, code: "failed" };
+  }
+}
+
+// How long the colour-set offers read and purchase may take. The read is
+// optional (a purchase's reload waits on it), and a purchase past its
+// deadline is reported as unconfirmed, so neither holds the page up.
+export const COLOUR_SET_OFFERS_TIMEOUT_MS = 10_000;
+export const COLOUR_SET_PURCHASE_TIMEOUT_MS = 30_000;
+
+// GET /shop/colour-set-offers: the signed-in player's open colour-set offers
+// (see ColourSetOfferSchema). false when it can't be read (or took too
+// long); callers then show no offer.
+export async function fetchColourSetOffers(): Promise<
+  ColourSetOffer[] | false
+> {
+  try {
+    const response = await fetch(`${getApiBase()}/shop/colour-set-offers`, {
+      headers: { Authorization: await getAuthHeader() },
+      signal: AbortSignal.timeout(COLOUR_SET_OFFERS_TIMEOUT_MS),
+    });
+    if (!response.ok) {
+      console.warn("fetchColourSetOffers: request failed", response.status);
+      return false;
+    }
+    const parsed = ColourSetOffersResponseSchema.safeParse(
+      await response.json(),
+    );
+    if (!parsed.success) {
+      console.warn("fetchColourSetOffers: Zod validation failed");
+      return false;
+    }
+    return parsed.data.offers;
+  } catch (e) {
+    console.warn("fetchColourSetOffers: request failed", e);
+    return false;
+  }
+}
+
+export type PurchaseColourSetResult =
+  // `amount` is what was charged, when the response says so.
+  | { ok: true; amount?: number }
+  // 403 offer_unavailable: no open offer for the pattern in this currency
+  // (expired, or never opened). Nothing charged.
+  | { ok: false; code: "offer_unavailable" }
+  | { ok: false; code: "insufficient_balance" }
+  | { ok: false; code: "debt"; debt: string }
+  // 409: one or more colours are owned already (also a retry after a
+  // timed-out success). Nothing charged.
+  | { ok: false; code: "already_owned"; ownedFlareNames: string[] }
+  | { ok: false; code: "price_changed"; amount?: number }
+  | NotAvailableResult
+  // `stillWanted` said no once the token was read (another account signed
+  // in meanwhile): nothing was sent.
+  | { ok: false; code: "cancelled" }
+  // No answer before the deadline. Giving up on the request doesn't undo it
+  // on the server, so the order may have gone through.
+  | { ok: false; code: "unconfirmed" }
+  | { ok: false; code: "failed" };
+
+// POST /shop/purchase/colour-set: buy some or all of a pattern's remaining
+// colours through the colour-set offer, in one transaction. Any error means
+// no debit and no grants. `stillWanted` is asked once the token is in hand,
+// as purchaseWithCurrency does: reading it can refresh the JWT into another
+// tab's sign-in, which would charge that account.
+export async function purchaseColourSet(
+  patternName: string,
+  colorPaletteNames: string[],
+  currencyType: "hard" | "soft",
+  priceCheck?: PurchasePriceCheck,
+  stillWanted: () => boolean = () => true,
+): Promise<PurchaseColourSetResult> {
+  const end = trackCheckout({
+    item: `pattern:${patternName}`,
+    price: priceCheck?.expectedAmount,
+    currency: currencyOf(currencyType),
+  });
+  const result = await sendColourSetPurchase(
+    patternName,
+    colorPaletteNames,
+    currencyType,
+    priceCheck,
+    stillWanted,
+  );
+  endFromCurrencyResult(end, result);
+  return result;
+}
+
+async function sendColourSetPurchase(
+  patternName: string,
+  colorPaletteNames: string[],
+  currencyType: "hard" | "soft",
+  priceCheck: PurchasePriceCheck | undefined,
+  stillWanted: () => boolean,
+): Promise<PurchaseColourSetResult> {
+  try {
+    const authorization = await getAuthHeader();
+    if (!stillWanted()) return { ok: false, code: "cancelled" };
+    const response = await fetch(
+      withClientPlatform(`${getApiBase()}/shop/purchase/colour-set`),
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: authorization,
+        },
+        body: JSON.stringify({
+          patternName,
+          colorPaletteNames,
+          currencyType,
+          ...priceCheckFields(priceCheck),
+        }),
+        signal: AbortSignal.timeout(COLOUR_SET_PURCHASE_TIMEOUT_MS),
+      },
+    );
+    if (response.status === 401) {
+      // A 401 for a token that's no longer the session's says nothing about
+      // the session now, so it mustn't end it.
+      if (!stillWanted()) return { ok: false, code: "cancelled" };
+      await logOut();
+      return { ok: false, code: "failed" };
+    }
+    if (response.status === 403) {
+      return { ok: false, code: "offer_unavailable" };
+    }
+    if (response.status === 400) {
+      const body = await response.json().catch(() => null);
+      const debt = parseDebtRefusal(body, "purchaseColourSet");
+      if (debt !== undefined) return debt;
+      if (body?.code === "insufficient_balance") {
+        return { ok: false, code: "insufficient_balance" };
+      }
+      console.warn("purchaseColourSet: unrecognised 400 response");
+      return { ok: false, code: "failed" };
+    }
+    if (response.status === 409) {
+      const body = await response.json().catch(() => null);
+      const notAvailable = notAvailableRefusal(body);
+      if (notAvailable !== null) return notAvailable;
+      const priceChanged = priceChangedRefusal(body);
+      if (priceChanged !== null) return priceChanged;
+      const owned: unknown = body?.ownedFlareNames;
+      return {
+        ok: false,
+        code: "already_owned",
+        ownedFlareNames: Array.isArray(owned)
+          ? owned.filter((f): f is string => typeof f === "string")
+          : [],
+      };
+    }
+    if (!response.ok) {
+      console.error("purchaseColourSet: request failed", response.status);
+      return { ok: false, code: "failed" };
+    }
+    const body = await response.json().catch(() => null);
+    const amount = Number(body?.amount);
+    return {
+      ok: true,
+      amount:
+        typeof body?.amount === "string" && Number.isFinite(amount)
+          ? amount
+          : undefined,
+    };
+  } catch (e) {
+    console.error("purchaseColourSet: request failed", e);
+    if (isAbortError(e)) return { ok: false, code: "unconfirmed" };
     return { ok: false, code: "failed" };
   }
 }
@@ -1268,6 +1846,9 @@ export type PurchaseCosmeticPackResult =
   // which). Also what a retry after a timed-out success returns — treat it as
   // "already bought" and refetch /users/@me. Nothing charged.
   | { ok: false; code: "already_owned"; ownedFlareNames: string[] }
+  // 409 price_changed: see PurchaseWithCurrencyResult. Nothing charged.
+  | { ok: false; code: "price_changed"; amount?: number }
+  | NotAvailableResult
   | { ok: false; code: "failed" };
 
 const PACK_UNAVAILABLE_REASONS = [
@@ -1284,16 +1865,45 @@ const PACK_UNAVAILABLE_REASONS = [
 // Any error means no debit and no grants.
 export async function purchaseCosmeticPack(
   packName: string,
+  placement?: StorePlacement,
+  priceCheck?: PurchasePriceCheck,
+): Promise<PurchaseCosmeticPackResult> {
+  const end = trackCheckout({
+    item: `cosmeticPack:${packName}`,
+    placement,
+    price: priceCheck?.expectedAmount,
+    currency: "plutonium",
+  });
+  const result = await sendCosmeticPackPurchase(
+    packName,
+    placement,
+    priceCheck,
+  );
+  endFromCurrencyResult(end, result);
+  return result;
+}
+
+async function sendCosmeticPackPurchase(
+  packName: string,
+  placement: StorePlacement | undefined,
+  priceCheck: PurchasePriceCheck | undefined,
 ): Promise<PurchaseCosmeticPackResult> {
   try {
-    const response = await fetch(`${getApiBase()}/shop/purchase/pack`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: await getAuthHeader(),
+    const response = await fetch(
+      withClientPlatform(`${getApiBase()}/shop/purchase/pack`),
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: await getAuthHeader(),
+        },
+        body: JSON.stringify({
+          packName,
+          ...(placement ? { placement } : {}),
+          ...priceCheckFields(priceCheck),
+        }),
       },
-      body: JSON.stringify({ packName }),
-    });
+    );
     if (response.status === 401) {
       await logOut();
       return { ok: false, code: "failed" };
@@ -1318,6 +1928,10 @@ export async function purchaseCosmeticPack(
     }
     if (response.status === 409) {
       const body = await response.json().catch(() => null);
+      const notAvailable = notAvailableRefusal(body);
+      if (notAvailable !== null) return notAvailable;
+      const priceChanged = priceChangedRefusal(body);
+      if (priceChanged !== null) return priceChanged;
       const owned: unknown = body?.ownedFlareNames;
       return {
         ok: false,
@@ -1354,13 +1968,18 @@ export async function purchaseCosmeticPack(
 // credits the balance atomically. "not_found" covers unknown, already-claimed
 // and other players' rewards (indistinguishable by design); the usual cause is
 // a double-click or a second device claiming first, so callers should re-fetch
-// /users/@me and re-render rather than surface an error.
+// /users/@me and re-render rather than surface an error. `{ held }` is a reward
+// that can't be claimed yet (e.g. "trust": level Plutonium on an account that
+// isn't trusted): a 403 naming the hold, whose kind is passed on as named. It
+// stays pending, so nothing is lost.
 export async function claimReward(
   rewardId: string,
-): Promise<ClaimRewardResponse | "not_found" | false> {
+): Promise<ClaimRewardResponse | "not_found" | { held: string } | false> {
   try {
     const response = await fetch(
-      `${getApiBase()}/rewards/${encodeURIComponent(rewardId)}/claim`,
+      withClientPlatform(
+        `${getApiBase()}/rewards/${encodeURIComponent(rewardId)}/claim`,
+      ),
       {
         method: "POST",
         headers: {
@@ -1373,6 +1992,12 @@ export async function claimReward(
       return false;
     }
     if (response.status === 404) return "not_found";
+    if (response.status === 403) {
+      const hold = ClaimRewardHeldResponseSchema.safeParse(
+        await response.json().catch(() => null),
+      );
+      if (hold.success) return { held: hold.data.held };
+    }
     if (!response.ok) {
       console.error(
         "claimReward: request failed",
@@ -1399,12 +2024,15 @@ export async function claimAllRewards(): Promise<
   ClaimAllRewardsResponse | false
 > {
   try {
-    const response = await fetch(`${getApiBase()}/rewards/claim-all`, {
-      method: "POST",
-      headers: {
-        Authorization: await getAuthHeader(),
+    const response = await fetch(
+      withClientPlatform(`${getApiBase()}/rewards/claim-all`),
+      {
+        method: "POST",
+        headers: {
+          Authorization: await getAuthHeader(),
+        },
       },
-    });
+    );
     if (response.status === 401) {
       await logOut();
       return false;
@@ -1431,40 +2059,6 @@ export async function claimAllRewards(): Promise<
   }
 }
 
-export async function createCustomCurrencyCheckout(
-  hardAmount: number,
-): Promise<string | false> {
-  try {
-    const response = await fetch(
-      `${getApiBase()}/stripe/create-custom-currency-checkout`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: await getAuthHeader(),
-        },
-        body: JSON.stringify({
-          hardAmount: hardAmount,
-          hostname: window.location.origin,
-        }),
-      },
-    );
-    if (!response.ok) {
-      console.error(
-        "createCustomCurrencyCheckout: request failed",
-        response.status,
-        response.statusText,
-      );
-      return false;
-    }
-    const json = await response.json();
-    return json.url;
-  } catch (e) {
-    console.error("createCustomCurrencyCheckout: request failed", e);
-    return false;
-  }
-}
-
 // What the caller wants to buy. `provider` is chosen explicitly by the client
 // (see paymentsProvider() in Payments.ts) — the server never infers the rail.
 // Exactly one identifier travels with each kind, and it is always a NAME: the
@@ -1480,7 +2074,11 @@ export type PaymentsCheckoutRequest = (
   | { kind: "currency_pack"; packName: string }
   | { kind: "custom_currency"; hardAmount: number }
   | { kind: "subscription_tier"; tierName: string }
-) & { provider: PaymentsProvider; handoffs?: PaymentsHandoff[] };
+) & {
+  provider: PaymentsProvider;
+  handoffs?: PaymentsHandoff[];
+  placement?: StorePlacement;
+};
 
 export type PaymentsCheckoutResult =
   | { ok: true; data: PaymentsCheckoutResponse }
@@ -1488,6 +2086,8 @@ export type PaymentsCheckoutResult =
   // "Invalid hostname", soft_pack_not_purchasable) or a 200 body we could not
   // read. Not actionable by the player; log it and show a generic failure.
   | { ok: false; code: "client_bug" }
+  // 403: the tier is sold only to players who own OpenFront on Steam.
+  | { ok: false; code: "steam_licence_required" }
   // 400 "Pack not available" / "Tier not available": the catalog this client
   // rendered from is stale. Refetch cosmetics.json before showing the store
   // again.
@@ -1535,6 +2135,21 @@ export type PaymentsCheckoutResult =
   // (a double click, or the store offered a tier they have). Nothing was
   // charged.
   | { ok: false; code: "already_subscribed"; existingTier: string }
+  // 409 subscription_past_due: the player's Stripe subscription failed to
+  // renew and Stripe is still retrying it, so a second one would double-bill.
+  // The recovery is fixing the card in the billing portal, which admits a
+  // past_due subscription even though /users/@me does not return it.
+  | { ok: false; code: "subscription_past_due" }
+  // 409 starter_pack_used: the once-per-player starter pack was already
+  // bought. Refused before any payment, so nothing was charged. `sentAs` is
+  // the session (its subject) whose token the checkout carried: the account
+  // that was refused, which may be neither the one shown nor the one signed
+  // in by now.
+  | { ok: false; code: "starter_pack_used"; sentAs: string | null }
+  // 409 starter_pack_item_owned: the player already owns something in the
+  // starter pack. Also before any payment. The server's list of owned items
+  // is not passed on; the message does not need it.
+  | { ok: false; code: "starter_pack_item_owned" }
   // 409 tier_change_unavailable_on_provider: a Steam subscriber tried to
   // change tier and Steam refused a second agreement while one is live, or
   // tier changes are switched off on that rail. `message` is the server's
@@ -1598,17 +2213,26 @@ export async function createPaymentsCheckout(
   request: PaymentsCheckoutRequest,
 ): Promise<PaymentsCheckoutResult> {
   try {
-    const response = await fetch(`${getApiBase()}/payments/checkout`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: await getAuthHeader(),
+    const authorization = await getAuthHeader();
+    // From the token itself: getAuthHeader can refresh into another tab's
+    // sign-in, and the session can have changed again since.
+    const sentAs = authorization.startsWith("Bearer ")
+      ? sessionSubOf(authorization.slice("Bearer ".length))
+      : null;
+    const response = await fetch(
+      withClientPlatform(`${getApiBase()}/payments/checkout`),
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: authorization,
+        },
+        body: JSON.stringify({
+          ...request,
+          hostname: window.location.origin,
+        }),
       },
-      body: JSON.stringify({
-        ...request,
-        hostname: window.location.origin,
-      }),
-    });
+    );
 
     if (response.status === 401) {
       await logOut();
@@ -1679,6 +2303,15 @@ export async function createPaymentsCheckout(
         if (reason === "pending_provider_transaction" && provider !== null) {
           return { ok: false, code: "pending_provider_transaction", provider };
         }
+        if (reason === "subscription_past_due") {
+          return { ok: false, code: "subscription_past_due" };
+        }
+        if (reason === "starter_pack_used") {
+          return { ok: false, code: "starter_pack_used", sentAs };
+        }
+        if (reason === "starter_pack_item_owned") {
+          return { ok: false, code: "starter_pack_item_owned" };
+        }
         if (reason === "already_subscribed") {
           return {
             ok: false,
@@ -1698,6 +2331,10 @@ export async function createPaymentsCheckout(
             message: typeof body?.message === "string" ? body.message : "",
           };
         }
+      }
+
+      if (response.status === 403 && reason === "steam_licence_required") {
+        return { ok: false, code: "steam_licence_required" };
       }
 
       if (response.status === 501 && provider !== null) {
@@ -1805,6 +2442,196 @@ export async function finalizeSteamOrder(
   }
 }
 
+/**
+ * What started a check, for the server's metrics: the manual button, the
+ * return from the store, or the Steam app's local ownership flip. A retry
+ * is labelled "<trigger>_retry", so it doesn't inflate the main counts.
+ */
+export type SteamRefreshTrigger =
+  | "button"
+  | "return"
+  | "local"
+  | "return_retry"
+  | "local_retry";
+
+export type SteamRefreshResult =
+  // `answered`: Steam replied. `gained`: something new was granted.
+  // `scenarioEditor`: the account now holds the Scenario Editor DLC.
+  | {
+      ok: true;
+      answered: boolean;
+      gained: boolean;
+      scenarioEditor: boolean;
+    }
+  // 400 steam_not_linked: the account has no Steam identity to check.
+  | { ok: false; code: "steam_not_linked" }
+  // `retryAfterSeconds`: the server's Retry-After, or 120 when it's missing.
+  | { ok: false; code: "rate_limited"; retryAfterSeconds: number }
+  | { ok: false; code: "unauthorized" }
+  // No request went out (no usable session): nothing was spent, and the
+  // caller may owe the same check again.
+  | { ok: false; code: "not_sent" }
+  | { ok: false; code: "failed" };
+
+const STEAM_REFRESH_DEFAULT_RETRY_SECONDS = 120;
+// A bound on what the header may ask for: setTimeout fires at once past
+// 2^31 ms (24 days); the server's daily cap asks for up to a day.
+const STEAM_REFRESH_MAX_RETRY_SECONDS = 86_400;
+
+const SteamRefreshResponseSchema = z.object({
+  answered: z.boolean(),
+  gained: z.boolean(),
+  scenarioEditor: z.boolean(),
+});
+
+// POST /users/@me/steam/refresh — asks the server to re-read the account's
+// Steam entitlements now. Otherwise ownership is only re-read at login, at
+// most once an hour per account (so up to ~75 minutes after a purchase).
+export async function refreshSteamEntitlements(
+  trigger: SteamRefreshTrigger,
+): Promise<SteamRefreshResult> {
+  try {
+    const auth = await getAuthHeader();
+    // No usable session (signed out, or a refresh that failed for now): there
+    // is nothing to check for, and a 401 must not end a session that may well
+    // still be valid. A retryable failure, as requestUserMe treats it.
+    if (auth === "") return { ok: false, code: "not_sent" };
+    // The account this request is for, so a late 401 can be told from one for
+    // the current session (the same guard requestUserMe applies).
+    const sub = sessionSubOf(auth.slice("Bearer ".length));
+    const response = await fetch(`${getApiBase()}/users/@me/steam/refresh`, {
+      method: "POST",
+      headers: { Authorization: auth, "Content-Type": "application/json" },
+      body: JSON.stringify({ trigger }),
+      // Covers the body read too, so a stalled server fails the call (a
+      // retryable "failed") instead of leaving the check pending for good.
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (response.status === 401) {
+      // logOut() revokes whatever session is live *now*: only when the 401 is
+      // for the account still signed in, not one that replaced it meanwhile.
+      if (sub !== null && isSessionActive(sub)) await logOut();
+      return { ok: false, code: "unauthorized" };
+    }
+    if (response.status === 429) {
+      const retry = Number(response.headers.get("Retry-After"));
+      return {
+        ok: false,
+        code: "rate_limited",
+        retryAfterSeconds:
+          Number.isFinite(retry) && retry > 0
+            ? Math.min(Math.ceil(retry), STEAM_REFRESH_MAX_RETRY_SECONDS)
+            : STEAM_REFRESH_DEFAULT_RETRY_SECONDS,
+      };
+    }
+    if (response.status === 400) {
+      const body: unknown = await response.json().catch(() => null);
+      if (
+        typeof body === "object" &&
+        body !== null &&
+        "reason" in body &&
+        body.reason === "steam_not_linked"
+      ) {
+        return { ok: false, code: "steam_not_linked" };
+      }
+      return { ok: false, code: "failed" };
+    }
+    if (!response.ok) {
+      console.error(
+        "refreshSteamEntitlements: request failed",
+        response.status,
+      );
+      return { ok: false, code: "failed" };
+    }
+    const parsed = SteamRefreshResponseSchema.safeParse(await response.json());
+    if (!parsed.success) {
+      console.error(
+        "refreshSteamEntitlements: Zod validation failed",
+        z.prettifyError(parsed.error),
+      );
+      return { ok: false, code: "failed" };
+    }
+    return { ok: true, ...parsed.data };
+  } catch (e) {
+    console.error("refreshSteamEntitlements: request failed", e);
+    return { ok: false, code: "failed" };
+  }
+}
+
+export type FinalizeGooglePurchaseResult =
+  // "settled": credited, by this post when `credited` is true (absent from an
+  // API that predates it). "pending": Play has not taken the money yet; the
+  // server credits it when the purchase completes.
+  | { ok: true; status: "settled"; credited?: boolean }
+  | { ok: true; status: "pending" }
+  // 409: the server will never credit this purchase. `reason` is the server's.
+  | { ok: false; code: "refused"; reason: string }
+  | { ok: false; code: "rate_limited" }
+  | { ok: false; code: "unauthorized" }
+  // The server could not decide (5xx, Google unreachable, network error, an
+  // unreadable answer). Nothing was lost: the purchase stays unconsumed and
+  // posting it again is the retry.
+  | { ok: false; code: "retry_later" }
+  // 400 / 403 and any other answer.
+  | { ok: false; code: "failed" };
+
+// POST /payments/google/finalize — credits a Google Play purchase. The server
+// consumes the purchase once it is credited, so posting the same token again
+// is always safe. Never log the token.
+export async function finalizeGooglePurchase(
+  purchaseToken: string,
+): Promise<FinalizeGooglePurchaseResult> {
+  try {
+    const response = await fetch(`${getApiBase()}/payments/google/finalize`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: await getAuthHeader(),
+      },
+      body: JSON.stringify({ purchaseToken }),
+    });
+    if (response.status === 401) {
+      await logOut();
+      return { ok: false, code: "unauthorized" };
+    }
+    if (response.status === 409) {
+      const body: unknown = await response.json().catch(() => null);
+      const reason =
+        typeof body === "object" &&
+        body !== null &&
+        "reason" in body &&
+        typeof body.reason === "string"
+          ? body.reason
+          : "unknown";
+      return { ok: false, code: "refused", reason };
+    }
+    if (response.status === 429) {
+      return { ok: false, code: "rate_limited" };
+    }
+    if (!response.ok) {
+      console.error("finalizeGooglePurchase: request failed", response.status);
+      return {
+        ok: false,
+        code: response.status >= 500 ? "retry_later" : "failed",
+      };
+    }
+    const parsed = GoogleFinalizeResponseSchema.safeParse(
+      await response.json(),
+    );
+    if (!parsed.success) {
+      console.error(
+        "finalizeGooglePurchase: Zod validation failed",
+        z.prettifyError(parsed.error),
+      );
+      return { ok: false, code: "retry_later" };
+    }
+    return { ok: true, ...parsed.data };
+  } catch (e) {
+    console.error("finalizeGooglePurchase: request failed", e);
+    return { ok: false, code: "retry_later" };
+  }
+}
+
 export async function cancelSubscription(): Promise<boolean> {
   try {
     const response = await fetch(`${getApiBase()}/subscriptions/@me/cancel`, {
@@ -1832,9 +2659,89 @@ export async function cancelSubscription(): Promise<boolean> {
   }
 }
 
+export async function markNoticeSeen(notice: string): Promise<boolean> {
+  try {
+    const response = await fetch(`${getApiBase()}/users/@me/notices`, {
+      method: "POST",
+      headers: {
+        Authorization: await getAuthHeader(),
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ notice }),
+    });
+    if (!response.ok) {
+      console.error(
+        "markNoticeSeen: request failed",
+        response.status,
+        response.statusText,
+      );
+      return false;
+    }
+    return true;
+  } catch (e) {
+    console.error("markNoticeSeen: request failed", e);
+    return false;
+  }
+}
+
+/**
+ * Acknowledges a staff warning. True also when the API no longer knows it:
+ * there is nothing left to acknowledge.
+ */
+export async function acknowledgeWarning(id: string): Promise<boolean> {
+  try {
+    const response = await fetch(
+      `${getApiBase()}/users/@me/warnings/${encodeURIComponent(id)}/acknowledge`,
+      {
+        method: "POST",
+        headers: { Authorization: await getAuthHeader() },
+        // The button is off while this runs, and it's the only way on.
+        signal: AbortSignal.timeout(10_000),
+      },
+    );
+    if (!response.ok && response.status !== 404) {
+      console.error(
+        "acknowledgeWarning: request failed",
+        response.status,
+        response.statusText,
+      );
+      return false;
+    }
+    return true;
+  } catch (e) {
+    console.error("acknowledgeWarning: request failed", e);
+    return false;
+  }
+}
+
+export async function markMessageSeen(kind: string): Promise<boolean> {
+  try {
+    const response = await fetch(`${getApiBase()}/users/@me/messages/seen`, {
+      method: "POST",
+      headers: {
+        Authorization: await getAuthHeader(),
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ kind }),
+    });
+    if (!response.ok) {
+      console.error(
+        "markMessageSeen: request failed",
+        response.status,
+        response.statusText,
+      );
+      return false;
+    }
+    return true;
+  } catch (e) {
+    console.error("markMessageSeen: request failed", e);
+    return false;
+  }
+}
+
 export async function changeSubscriptionTier(
   tierName: string,
-): Promise<boolean | "rate_limited"> {
+): Promise<boolean | "rate_limited" | "steam_licence_required"> {
   try {
     const response = await fetch(
       `${getApiBase()}/subscriptions/@me/change-tier`,
@@ -1854,6 +2761,12 @@ export async function changeSubscriptionTier(
     // The API allows one tier change per minute per player.
     if (response.status === 429) {
       return "rate_limited";
+    }
+    if (response.status === 403) {
+      const body = await response.json().catch(() => null);
+      if (body?.reason === "steam_licence_required") {
+        return "steam_licence_required";
+      }
     }
     if (!response.ok) {
       console.error(
@@ -1906,12 +2819,21 @@ export async function openSubscriptionPortal(): Promise<string | false> {
 // publicly listed lobby. False on any failure: callers use this to hide
 // host powers that the server blocks in listed games anyway, so the safe
 // default is to change nothing.
+//
+// The play token proves the caller is in the game: the server answers
+// only the site Worker and people in the game.
 export async function fetchLobbyListed(gameID: string): Promise<boolean> {
   try {
     await ensureServerList();
+    const token = await getPlayToken();
     const res = await fetch(
       `${ClientEnv.gameHttpBase(gameID)}/${ClientEnv.gameWorkerPath(gameID)}/api/game/${gameID}`,
-      { headers: { Accept: "application/json" } },
+      {
+        headers: {
+          Accept: "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+      },
     );
     if (!res.ok) return false;
     const json = await res.json();
@@ -1930,6 +2852,7 @@ export async function fetchLobbyListed(gameID: string): Promise<boolean> {
 export async function setLobbyListed(
   gameID: string,
   listed: boolean,
+  options: { autoStartMs?: number; maxPlayers?: number } = {},
 ): Promise<{ ok: true; listed: boolean } | { ok: false; error?: string }> {
   try {
     await ensureServerList();
@@ -1942,7 +2865,7 @@ export async function setLobbyListed(
           "Content-Type": "application/json",
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify({ listed }),
+        body: JSON.stringify({ listed, ...options }),
       },
     );
     const body = await response.json().catch(() => null);
@@ -1959,11 +2882,74 @@ export async function setLobbyListed(
   }
 }
 
+// POST /api/game/:id/queue on the game server — the host of a listed lobby
+// pays plutonium to put it in the public Special queue. The worker charges
+// through the API with the host's token. On failure, `error` is the server's
+// code when available ("insufficient_balance", "queue_payment_failed", ...).
+export async function queueLobby(
+  gameID: string,
+): Promise<{ ok: true } | { ok: false; error?: string }> {
+  try {
+    await ensureServerList();
+    const token = await getPlayToken();
+    const response = await fetch(
+      withClientPlatform(
+        `${ClientEnv.gameHttpBase(gameID)}/${ClientEnv.gameWorkerPath(gameID)}/api/game/${gameID}/queue`,
+      ),
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      },
+    );
+    if (response.ok) return { ok: true };
+    const body = await response.json().catch(() => null);
+    return { ok: false, error: body?.error };
+  } catch (e) {
+    console.error("queueLobby: request failed", e);
+    return { ok: false };
+  }
+}
+
+// POST /api/game/:id/boost on the game server — a player in a scheduled
+// public lobby pays plutonium to move it to the front of its queue. The
+// worker charges through the API with the player's token. On failure,
+// `status` is the HTTP status (402 = can't afford it, 409 = the lobby can no
+// longer be boosted).
+export async function boostLobby(
+  gameID: string,
+): Promise<{ ok: true } | { ok: false; status?: number }> {
+  try {
+    await ensureServerList();
+    const token = await getPlayToken();
+    const response = await fetch(
+      withClientPlatform(
+        `${ClientEnv.gameHttpBase(gameID)}/${ClientEnv.gameWorkerPath(gameID)}/api/game/${gameID}/boost`,
+      ),
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      },
+    );
+    if (response.ok) return { ok: true };
+    return { ok: false, status: response.status };
+  } catch (e) {
+    console.error("boostLobby: request failed", e);
+    return { ok: false };
+  }
+}
+
 // POST /api/create_game on the game server — mints a fresh private lobby with
 // the caller as creator. Deliberately has no worker prefix and no id: the edge
 // (nginx in prod, the vite dev proxy locally) picks a worker, which mints a
-// self-owned id and returns it.
-export async function createLobby(): Promise<GameInfo> {
+// self-owned id and returns it, along with the play token the lobby was
+// created under. The host must join with that same token: a cookieless guest
+// (blocked third-party cookies, some iframes) is minted a new identity on each
+// JWT refresh, and a refresh landing between create and join leaves the host
+// in their own lobby as someone who is not its creator.
+export async function createLobby(): Promise<{
+  lobby: GameInfo;
+  creatorToken: string;
+}> {
   // A new game needs a server that takes new games on this build: ask the
   // API (multi-server v2), falling back to the page's own server. When the
   // list says nothing runs this build any more, creating against the page's
@@ -2013,7 +2999,7 @@ export async function createLobby(): Promise<GameInfo> {
     const data = await response.json();
     console.log("Success:", data);
 
-    return data as GameInfo;
+    return { lobby: data as GameInfo, creatorToken: token };
   } catch (error) {
     console.error("Error creating lobby:", error);
     throw error;
@@ -2111,6 +3097,89 @@ export function isPageBoundsMessage(body: unknown): boolean {
   );
 }
 
+// Whether the casual 1v1/2v2 queues are open, and when that next changes
+// (GET /matchmaking/hours). Null when it can't be read.
+export const CasualHoursSchema = z.object({
+  open: z.boolean(),
+  opensAt: z.string().nullable(),
+  closesAt: z.string().nullable(),
+});
+export type CasualHours = z.infer<typeof CasualHoursSchema>;
+
+export async function fetchCasualHours(): Promise<CasualHours | null> {
+  try {
+    const res = await fetch(`${getApiBase()}/matchmaking/hours`, {
+      headers: { Accept: "application/json" },
+    });
+    if (!res.ok) return null;
+    const parsed = z
+      .object({ casual: CasualHoursSchema })
+      .safeParse(await res.json());
+    return parsed.success ? parsed.data.casual : null;
+  } catch (error) {
+    console.warn("fetchCasualHours failed", error);
+    return null;
+  }
+}
+
+// A season's frozen standings for one ladder; empty when it has none (yet),
+// null when the request failed.
+export async function fetchSeasonStandings(
+  season: number,
+  ladder: "ffa" | "1v1" | "2v2",
+): Promise<SeasonStandingsResponse | null> {
+  try {
+    const url = new URL(`${getApiBase()}/leaderboard/ranked/season/${season}`);
+    url.searchParams.set("ladder", ladder);
+    const res = await fetch(url.toString(), {
+      headers: { Accept: "application/json" },
+    });
+    // 404 until the season is frozen: no standings yet, not a failure.
+    if (res.status === 404) return { season, ladder, entries: [] };
+    if (!res.ok) return null;
+    const parsed = SeasonStandingsResponseSchema.safeParse(await res.json());
+    return parsed.success ? parsed.data : null;
+  } catch (error) {
+    console.warn("fetchSeasonStandings failed", error);
+    return null;
+  }
+}
+
+// The 1v1/2v2 season running today, from GET /public/ranked/seasons (the FFA
+// rating has its own seasons). Null between seasons or when unreadable.
+export async function fetchRankedSeason(): Promise<{
+  number: number;
+  startDate: string;
+  endDate: string | null;
+} | null> {
+  try {
+    const res = await fetch(`${getApiBase()}/public/ranked/seasons`, {
+      headers: { Accept: "application/json" },
+    });
+    if (!res.ok) return null;
+    const parsed = z
+      .object({
+        seasons: z.array(
+          z.object({
+            number: z.number().int(),
+            startDate: z.string(),
+            endDate: z.string().nullable(),
+          }),
+        ),
+      })
+      .safeParse(await res.json());
+    if (!parsed.success) return null;
+    const today = new Date().toISOString().slice(0, 10);
+    const running = parsed.data.seasons.filter(
+      (s) => s.startDate <= today && (s.endDate === null || s.endDate >= today),
+    );
+    return running[running.length - 1] ?? null;
+  } catch (error) {
+    console.warn("fetchRankedSeason failed", error);
+    return null;
+  }
+}
+
 export async function fetchPlayerLeaderboard(
   page: number,
 ): Promise<RankedLeaderboardResponse | "reached_limit" | false> {
@@ -2149,6 +3218,103 @@ export async function fetchPlayerLeaderboard(
   } catch (err) {
     console.error("fetchPlayerLeaderboard: request failed", err);
     return false;
+  }
+}
+
+/** One FFA rank's board. `rank` is a tier family in lower case, e.g. "diamond". */
+export async function fetchFfaRankLeaderboard(
+  rank: string,
+  page: number,
+): Promise<FfaRankLeaderboardResponse | "reached_limit" | false> {
+  try {
+    const url = new URL(
+      `${getApiBase()}/leaderboard/ranked/ffa/${encodeURIComponent(rank)}`,
+    );
+    url.searchParams.set("page", String(page));
+    const res = await fetch(url.toString(), {
+      headers: { Accept: "application/json" },
+    });
+
+    if (!res.ok) {
+      if (res.status === 400) {
+        const body = await res.json().catch(() => null);
+        if (isPageBoundsMessage(body)) {
+          return "reached_limit";
+        }
+      }
+      console.warn(
+        "fetchFfaRankLeaderboard: unexpected status",
+        res.status,
+        res.statusText,
+      );
+      return false;
+    }
+
+    const parsed = FfaRankLeaderboardResponseSchema.safeParse(await res.json());
+    if (!parsed.success) {
+      console.warn(
+        "fetchFfaRankLeaderboard: Zod validation failed",
+        parsed.error.toString(),
+      );
+      return false;
+    }
+
+    return parsed.data;
+  } catch (err) {
+    console.error("fetchFfaRankLeaderboard: request failed", err);
+    return false;
+  }
+}
+
+/** One page of the globally ordered FFA Top 250 (five pages maximum). */
+export async function fetchFfaAllRanksLeaderboard(
+  page: number,
+): Promise<FfaAllRanksLeaderboardResponse | "reached_limit" | false> {
+  try {
+    const url = new URL(`${getApiBase()}/leaderboard/ranked/ffa/all`);
+    url.searchParams.set("page", String(page));
+    const res = await fetch(url.toString(), {
+      headers: { Accept: "application/json" },
+    });
+    if (!res.ok) {
+      if (res.status === 400) {
+        const body = await res.json().catch(() => null);
+        if (isPageBoundsMessage(body)) return "reached_limit";
+      }
+      return false;
+    }
+    const parsed = FfaAllRanksLeaderboardResponseSchema.safeParse(
+      await res.json(),
+    );
+    return parsed.success ? parsed.data : false;
+  } catch (err) {
+    console.warn("fetchFfaAllRanksLeaderboard: request failed", err);
+    return false;
+  }
+}
+
+/** The signed-in player's rank position and global position; null if the request fails. */
+export async function fetchFfaRankPosition(): Promise<{
+  position: number | null;
+  globalPosition: number | null;
+} | null> {
+  try {
+    const res = await fetch(`${getApiBase()}/users/@me/ffa_rank_position`, {
+      headers: {
+        Accept: "application/json",
+        Authorization: await getAuthHeader(),
+      },
+    });
+    if (!res.ok) return null;
+    const parsed = FfaRankPositionResponseSchema.safeParse(await res.json());
+    if (!parsed.success) return null;
+    return {
+      position: parsed.data.position,
+      globalPosition: parsed.data.globalPosition ?? null,
+    };
+  } catch (err) {
+    console.warn("fetchFfaRankPosition: request failed", err);
+    return null;
   }
 }
 
@@ -2266,4 +3432,14 @@ async function getServedConfig<T>(
 // Fails closed: any error, non-200, or legacy payload lands on the bundled empty feed.
 export async function getStreams(): Promise<StreamsFeed> {
   return getServedConfig("streams.json", StreamsFeedSchema, streamsFallback);
+}
+
+// The Jingle Jam banner and lobby tracker feed. Fails closed to the bundled "off", so a
+// broken or old API shows nothing rather than a wrong total.
+export async function getJingleJam(): Promise<JingleJamFeed> {
+  return getServedConfig(
+    "jinglejam.json",
+    JingleJamFeedSchema,
+    jingleJamFallback,
+  );
 }

@@ -1,5 +1,5 @@
-import { effectTypeForSlot } from "../../core/CosmeticSchemas";
-import type { PlayerCosmetics } from "../../core/Schemas";
+import { effectTypeForSlot } from "@openfront/shared/CosmeticSchemas";
+import type { PlayerCosmetics } from "@openfront/shared/WireSchemas";
 import type { GraphicsOverrides } from "../render/gl/GraphicsOverrides";
 
 export type CosmeticVisibility = NonNullable<GraphicsOverrides["cosmetics"]>;
@@ -8,23 +8,25 @@ export type CosmeticVisibility = NonNullable<GraphicsOverrides["cosmetics"]>;
 export type CosmeticOwner = "self" | "teammate" | "other";
 
 /**
- * The part of a player's equipped cosmetics this client draws. Your own
- * cosmetics are always drawn; anyone else's are limited first by whose
- * cosmetics the player chose to see, then by the per-category toggles.
+ * The part of a player's equipped cosmetics this client draws. None hides
+ * everyone's cosmetics; otherwise your own are always drawn and other
+ * players' cosmetics are limited by the owner and per-category toggles.
  */
 export function visibleCosmetics(
   cosmetics: PlayerCosmetics,
   visibility: CosmeticVisibility,
   owner: CosmeticOwner,
 ): PlayerCosmetics {
-  if (owner === "self") return cosmetics;
   const showFrom = visibility.showFrom ?? "everyone";
+  if (showFrom === "none") return accountMarks(cosmetics);
+  if (owner === "self") return cosmetics;
   if (
     showFrom === "self" ||
     (showFrom === "teammates" && owner !== "teammate")
   ) {
-    // The verified badge marks the account, it isn't a cosmetic.
-    return { verified: cosmetics.verified };
+    // The verified badge and the staff tag mark the account; they aren't
+    // cosmetics.
+    return accountMarks(cosmetics);
   }
 
   const visible: PlayerCosmetics = { ...cosmetics };
@@ -43,4 +45,11 @@ export function visibleCosmetics(
     );
   }
   return visible;
+}
+
+// What hiding cosmetics keeps: the marks that describe the account.
+function accountMarks(cosmetics: PlayerCosmetics): PlayerCosmetics {
+  const marks: PlayerCosmetics = { verified: cosmetics.verified };
+  if (cosmetics.staff !== undefined) marks.staff = cosmetics.staff;
+  return marks;
 }

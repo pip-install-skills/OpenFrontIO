@@ -1,21 +1,53 @@
-import type { PaymentsProvider } from "../core/ApiSchemas";
+import type {
+  PaymentsProvider,
+  StorePlacement,
+  UserMeResponse,
+} from "@openfront/shared/ApiSchemas";
 import {
   createPaymentsCheckout,
+  finalizeGooglePurchase,
   finalizeSteamOrder,
+  type FinalizeGooglePurchaseResult,
+  getUserMe,
   invalidateUserMe,
   type PaymentsCheckoutRequest,
   type PaymentsCheckoutResult,
 } from "./Api";
+import { currentSessionSub, getCachedPublicId } from "./Auth";
+import {
+  desktopPlayBilling,
+  isDesktopShell,
+  type PlayBilling,
+} from "./DesktopShell";
+import {
+  type CheckoutEndDetail,
+  checkoutItem,
+  endFromPurchaseOutcome,
+  trackCheckout,
+} from "./tracking/CheckoutTracking";
 import { showToast, translateText } from "./Utils";
 
 export type { PaymentsProvider };
+
+/**
+ * The checkout rails, plus two the checkout never sees. "google" is the
+ * Android app's Play billing: its purchases are credited by
+ * POST /payments/google/finalize, not bought through /payments/checkout.
+ * "none" is an Android app without the Play billing bridge, which sells
+ * nothing for real money.
+ */
+export type PaymentsRail = PaymentsProvider | "google" | "none";
 
 /**
  * Which payment rail this client buys on.
  *
  * The server does NOT infer the rail — `provider` is explicit on every
  * checkout — so this is the single place the decision is made. Steam inside
- * the desktop shell, Stripe on the web.
+ * the desktop shell, Google Play inside the Android app, Stripe on the web.
+ *
+ * The Android app must never reach Stripe either: Play is the only way it may
+ * take money for anything in the game. An Android app without the Play
+ * billing bridge (one older than it) is therefore "none", never "stripe".
  *
  * Note what this deliberately does NOT check: whether Steam is actually
  * running, or whether the shell is new enough to carry the microtxn bridge.
@@ -33,8 +65,23 @@ export type { PaymentsProvider };
  * simply settles via the poll loop instead of our finalize call, which is
  * exactly what `startPurchase` reports as pending.
  */
-export function paymentsProvider(): PaymentsProvider {
-  return steamBridge() !== undefined ? "steam" : "stripe";
+export function paymentsProvider(): PaymentsRail {
+  if (steamBridge() !== undefined) return "steam";
+  if (desktopPlayBilling() !== null) return "google";
+  // Any other shell is the Android app.
+  if (isDesktopShell()) return "none";
+  return "stripe";
+}
+
+/**
+ * True in the Android app, where Google Play is the only way to pay. Nothing
+ * else real-money (checkout, subscriptions, custom amounts, the billing
+ * portal) may be offered there, and nothing may point the player elsewhere to
+ * buy.
+ */
+export function sellsOnlyThroughPlay(): boolean {
+  const rail = paymentsProvider();
+  return rail === "google" || rail === "none";
 }
 
 // ---------------------------------------------------------------------------
@@ -64,12 +111,58 @@ export interface SteamMicroTxnBridge {
 // there on purpose), so narrow it locally -- same convention SteamSDK.ts
 // follows, and for the same reason (a second `declare global` with a different
 // type triggers TS2717).
-function steamBridge(): { microTxn?: SteamMicroTxnBridge } | undefined {
+interface SteamPaymentsBridge {
+  microTxn?: SteamMicroTxnBridge;
+  isOverlayAttached?: () => Promise<boolean>;
+}
+
+function steamBridge(): SteamPaymentsBridge | undefined {
   if (typeof window === "undefined") return undefined;
   const desktop = window.openfrontDesktop as
-    | { steam?: { microTxn?: SteamMicroTxnBridge } }
+    | { steam?: SteamPaymentsBridge }
     | undefined;
   return desktop?.steam;
+}
+
+/**
+ * Whether Steam can show its purchase dialog in this window. A shell too old
+ * to say is assumed to have the overlay, which is what every purchase before
+ * this assumed.
+ */
+async function steamOverlayAttached(): Promise<boolean> {
+  const check = steamBridge()?.isOverlayAttached;
+  if (typeof check !== "function") return true;
+  try {
+    return await check();
+  } catch (e) {
+    console.error("steamOverlayAttached: bridge failed", e);
+    return true;
+  }
+}
+
+/**
+ * How long after sending a player to Steam's approval page a refocused game
+ * window re-reads the account. The purchase settles when their browser
+ * reaches the return route, which this window never hears about.
+ */
+const BROWSER_APPROVAL_REFRESH_MS = 15 * 60 * 1000;
+
+let refreshAccount: () => unknown = () => invalidateUserMe();
+let browserApprovalUntil = 0;
+let refreshingOnFocus = false;
+
+/** Main supplies the refetch-and-broadcast, which lives above this module. */
+export function setPurchaseAccountRefresh(refresh: () => unknown): void {
+  refreshAccount = refresh;
+}
+
+function refreshOnReturnFromBrowser(): void {
+  browserApprovalUntil = Date.now() + BROWSER_APPROVAL_REFRESH_MS;
+  if (refreshingOnFocus) return;
+  refreshingOnFocus = true;
+  window.addEventListener("focus", () => {
+    if (Date.now() <= browserApprovalUntil) void refreshAccount();
+  });
 }
 
 /**
@@ -255,26 +348,51 @@ async function awaitSteamAuthorization(
 // The purchase flow.
 
 /** What to buy. The rail is chosen by {@link paymentsProvider}, not here. */
-export type PurchaseRequest =
+export type PurchaseRequest = (
   | { kind: "currency_pack"; packName: string }
   | { kind: "custom_currency"; hardAmount: number }
-  | { kind: "subscription_tier"; tierName: string };
+  | { kind: "subscription_tier"; tierName: string }
+) & {
+  /** Where in the store it was bought (store analytics); omitted when unknown. */
+  placement?: StorePlacement;
+};
+
+/** What a cancelled Steam purchase was for, and our own id for the order. */
+export interface CancelledSteamOrder {
+  item: string;
+  orderId: string;
+}
 
 export type PurchaseOutcome =
   // Navigation to the rail has been triggered; the page is going away.
   | { outcome: "redirecting" }
+  // A desktop without the Steam overlay: Steam's approval page is open in the
+  // player's browser, and the purchase settles when they approve it there.
+  | { outcome: "browser_approval" }
   // The Steam overlay purchase was approved and finalized.
   | { outcome: "completed" }
   // The player dismissed the Steam overlay. Nothing was charged and nothing
-  // was finalized.
-  | { outcome: "cancelled" }
+  // was finalized. `quiet`: nothing to tell them (they closed Play's sheet, or
+  // a purchase was already running). `steamOrder`: the order they turned down
+  // in Steam's window.
+  | { outcome: "cancelled"; quiet?: true; steamOrder?: CancelledSteamOrder }
   // The order is real and durable but its settlement is not ours to observe --
   // the server-side sweeper owns it. Say "check your order history"; never
-  // "purchase failed".
-  | { outcome: "pending" }
+  // "purchase failed". `message` replaces that line where the rail has a more
+  // precise one (Play).
+  | { outcome: "pending"; message?: string }
   // `message` is ready to display: already translated, or the server's own
-  // player-facing text where it had one.
-  | { outcome: "error"; message: string; refetchCatalog: boolean };
+  // player-facing text where it had one. `manageBilling` means the fix is in
+  // the billing portal, so callers should offer a way there. `refreshAccount`
+  // means the refusal shows our copy of the account is old: once the player
+  // has read the message, callers fetch it again (broadcastFreshUserMe).
+  | {
+      outcome: "error";
+      message: string;
+      refetchCatalog: boolean;
+      manageBilling?: true;
+      refreshAccount?: true;
+    };
 
 export type PurchaseError = Extract<PurchaseOutcome, { outcome: "error" }>;
 
@@ -296,8 +414,37 @@ function error(message: string, refetchCatalog = false): PurchaseError {
   return { outcome: "error", message, refetchCatalog };
 }
 
+/**
+ * Starter packs checkout refused as already used, each with the accounts it
+ * was refused to, for this page's life. An account is its session's subject,
+ * which is known even before its profile is.
+ * The account doesn't say so itself: after a refund the player owns none of the
+ * items, yet can't buy the pack again.
+ */
+const usedStarterPacks = new Map<string, Set<string>>();
+
+/**
+ * Whether checkout has told this player they already used this starter pack.
+ * With no token (a refresh that failed for now drops it but leaves the profile
+ * up), the player is the one shown, `userMe`.
+ */
+export function starterPackRefusedAsUsed(
+  packName: string,
+  userMe: UserMeResponse | false,
+): boolean {
+  const refused = usedStarterPacks.get(packName);
+  if (refused === undefined) return false;
+  const sub = currentSessionSub();
+  if (sub !== null) return refused.has(sub);
+  if (userMe === false) return false;
+  return [...refused].some(
+    (account) => getCachedPublicId(account) === userMe.player.publicId,
+  );
+}
+
 function checkoutError(
   result: Extract<PaymentsCheckoutResult, { ok: false }>,
+  request: PurchaseRequest,
 ): PurchaseError {
   switch (result.code) {
     case "listing_stale":
@@ -332,9 +479,31 @@ function checkoutError(
           provider: providerName(result.provider),
         }),
       );
+    case "subscription_past_due":
+      return {
+        ...error(translateText("store.subscription_past_due")),
+        manageBilling: true,
+      };
     // Nothing was charged; the store's own copy for "you have this already".
     case "already_subscribed":
       return error(translateText("store.already_subscribed"));
+    // Both are refused before any payment, so each message says nothing was
+    // charged. The pack was still on sale here, so the player got it, or one
+    // of its items, somewhere this page hasn't heard about.
+    case "starter_pack_used":
+      if (request.kind === "currency_pack" && result.sentAs !== null) {
+        const refused = usedStarterPacks.get(request.packName) ?? new Set();
+        usedStarterPacks.set(request.packName, refused.add(result.sentAs));
+      }
+      return {
+        ...error(translateText("store.starter_pack_used")),
+        refreshAccount: true,
+      };
+    case "starter_pack_item_owned":
+      return {
+        ...error(translateText("store.starter_pack_item_owned")),
+        refreshAccount: true,
+      };
     // The server's text says what to do (cancel in the Steam account, then
     // subscribe again); fall back to a generic line if it sent none.
     case "tier_change_unavailable_on_provider":
@@ -347,6 +516,8 @@ function checkoutError(
       );
     case "rate_limited":
       return error(translateText("store.checkout_rate_limited"));
+    case "steam_licence_required":
+      return error(translateText("store.steam_licence_required"));
     // Not a breakage: the rail is deliberately switched off (501, never 500).
     case "provider_unavailable":
       return error(translateText("store.checkout_rail_unavailable"));
@@ -377,6 +548,12 @@ export async function startPurchase(
 ): Promise<PurchaseOutcome> {
   const navigate = options.navigate ?? defaultNavigate;
   const provider = paymentsProvider();
+
+  // The Android app buys only through startPlayPurchase; nothing it shows
+  // should get here, and a checkout must never be minted for it if it does.
+  if (provider === "google" || provider === "none") {
+    return error(translateText("store.play_unavailable"));
+  }
 
   // Refuse a second overlay purchase while one is still waiting, BEFORE
   // minting an order for it.
@@ -412,31 +589,68 @@ export async function startPurchase(
   const reserved = provider === "steam";
   if (reserved) steamPurchaseInFlight = true;
   try {
-    return await runPurchase(provider, request, navigate);
+    const item = checkoutItem(request);
+    const attempt = (cashAttempts.get(item) ?? 0) + 1;
+    cashAttempts.set(item, attempt);
+    const startedAt = performance.now();
+    const end = trackCheckout({
+      item,
+      placement: request.placement,
+      currency: "cash",
+      provider,
+    });
+    const detail: CheckoutEndDetail = { provider, attempt };
+    const outcome = await runPurchase(provider, request, navigate, detail);
+    detail.seconds = Math.min(
+      Math.round((performance.now() - startedAt) / 1000),
+      86_400,
+    );
+    endFromPurchaseOutcome(end, outcome, detail);
+    return outcome;
   } finally {
     if (reserved) steamPurchaseInFlight = false;
   }
 }
 
+// Real-money checkouts started per item since the page loaded (analytics).
+const cashAttempts = new Map<string, number>();
+
+// `detail`: the order's id and where it stopped are added to it, for
+// analytics.
 async function runPurchase(
   provider: PaymentsProvider,
   request: PurchaseRequest,
   navigate: (url: string) => void,
+  detail: CheckoutEndDetail,
 ): Promise<PurchaseOutcome> {
+  // Leaving "client_overlay" out is what asks the server for Steam's web
+  // approval page instead of a dialog nobody would see.
+  const withoutOverlay =
+    provider === "steam" && !(await steamOverlayAttached());
   const result = await createPaymentsCheckout({
     provider,
     ...request,
+    ...(withoutOverlay ? { handoffs: ["redirect"] } : {}),
   } as PaymentsCheckoutRequest);
-  if (!result.ok) return checkoutError(result);
+  if (!result.ok) {
+    // The API drops an event whose reason is longer.
+    detail.reason = result.code.slice(0, 32);
+    return checkoutError(result, request);
+  }
 
   const { handoff, redirectUrl, orderId } = result.data;
+  if (orderId !== null) detail.order_id = orderId;
 
   if (handoff === "redirect") {
     // Verbatim. The URL is the rail's, signed and parameterised by it -- do
     // not parse it, append to it, or rewrite it. The schema has already
     // guaranteed it is non-null for this handoff.
     navigate(redirectUrl!);
-    return { outcome: "redirecting" };
+    if (provider !== "steam") return { outcome: "redirecting" };
+    // The desktop shell opens Steam's page in the OS browser and this window
+    // stays put.
+    refreshOnReturnFromBrowser();
+    return { outcome: "browser_approval" };
   }
 
   // handoff === "client_overlay": there is nothing to navigate to.
@@ -449,6 +663,7 @@ async function runPurchase(
       "startPurchase: client_overlay handoff without a usable bridge/order id",
       { hasBridge: bridge !== null, orderId },
     );
+    detail.reason = "steam_unobservable";
     return { outcome: "pending" };
   }
 
@@ -460,13 +675,28 @@ async function runPurchase(
   // SAFETY: finalize only on a reported authorization. A client-channel order
   // skips the server's abandon rule and settles unconditionally, so finalizing
   // a cancelled or unanswered dialog charges a player who walked away.
-  if (authorization === "timeout") return { outcome: "pending" };
-  if (!authorization.authorized) return { outcome: "cancelled" };
+  if (authorization === "timeout") {
+    detail.reason = "steam_no_answer";
+    return { outcome: "pending" };
+  }
+  if (!authorization.authorized) {
+    detail.reason = "steam_declined";
+    return {
+      outcome: "cancelled",
+      steamOrder: { item: checkoutItem(request), orderId },
+    };
+  }
 
   const finalized = await finalizeSteamOrder(orderId);
   // Steam authorized the purchase, so the money settles regardless of whether
   // our finalize call landed. An unreachable finalize is pending, not failed.
-  if (!finalized.ok) return { outcome: "pending" };
+  if (!finalized.ok) {
+    detail.reason = "finalize_failed";
+    return { outcome: "pending" };
+  }
+  if (finalized.resolution !== "settled") {
+    detail.reason = `finalize_${finalized.resolution}`;
+  }
 
   switch (finalized.resolution) {
     case "settled":
@@ -483,6 +713,357 @@ async function runPurchase(
     case "unresolved":
       return { outcome: "pending" };
   }
+}
+
+// ---------------------------------------------------------------------------
+// Google Play (the Android app).
+//
+// Play does the charging; the server credits the purchase when the client
+// posts its token to POST /payments/google/finalize, and consumes it once
+// credited. Until then the purchase stays in the bridge's unconsumed() list,
+// so posting it again is the retry: the drain below does that whenever the
+// app opens. The client never consumes anything itself.
+
+/**
+ * Play's local price for each product id it returned, or null when there is
+ * no bridge or Play could not answer. Ids Play did not return are absent.
+ */
+export async function fetchPlayPrices(
+  productIds: string[],
+): Promise<Map<string, string> | null> {
+  const billing = desktopPlayBilling();
+  if (billing === null) return null;
+  if (productIds.length === 0) return new Map();
+  const result = await billing.products(productIds);
+  if (result.status !== "ok") return null;
+  return new Map(result.products.map((p) => [p.productId, p.formattedPrice]));
+}
+
+// A purchase posts its own token, so a drain asked for while one runs waits
+// for it to finish.
+let playPurchaseInFlight = false;
+let playDrainAfterPurchase: string | null = null;
+// Whether any post has credited a purchase since the running purchase began:
+// a drain pass already running when the player tapped, or a follow-up post
+// for the same product, can credit the very purchase Play then answers
+// already_owned for.
+let playCreditedDuringPurchase = false;
+let playPurchaseProductId: string | null = null;
+
+/**
+ * The server's answer to one token a drain pass posted. "credited" is a
+ * purchase this post credited, "settled" one credited earlier (or by an API
+ * that does not say which). "pending" includes a purchase it could not decide
+ * yet; "refused" one it will never credit. The bridge does not say which
+ * product a token is for.
+ */
+type PlayDrainAnswer =
+  | "credited"
+  | "settled"
+  | "pending"
+  | "wrong_account"
+  | "refused";
+
+// The newest pass, the account it drains for, and its answers in order (null
+// when Play could not list the unconsumed purchases).
+interface PlayDrainPass {
+  account: string;
+  result: Promise<PlayDrainAnswer[] | null>;
+}
+let playDrain: PlayDrainPass | null = null;
+
+/**
+ * Buys one Play product. `productId` is the pack's googleProductId; `checkout`
+ * is the catalog item and placement it is tracked under.
+ *
+ * "pending" carries its own message: a purchase Play has not finished, and one
+ * the server could not credit yet, are both credited later without the player
+ * doing anything, and they need telling which.
+ */
+export async function startPlayPurchase(
+  productId: string | undefined,
+  checkout?: { item: string; placement?: StorePlacement },
+): Promise<PurchaseOutcome> {
+  const billing = desktopPlayBilling();
+  if (billing === null || productId === undefined) {
+    return error(translateText("store.play_unavailable"));
+  }
+  if (playPurchaseInFlight) return { outcome: "cancelled", quiet: true };
+  // Reserved before the first await, like steamPurchaseInFlight.
+  playPurchaseInFlight = true;
+  playCreditedDuringPurchase = false;
+  playPurchaseProductId = productId;
+  try {
+    const userMe = await getUserMe();
+    if (userMe === false) return error(translateText("store.login_required"));
+
+    const end =
+      checkout === undefined
+        ? null
+        : trackCheckout({ ...checkout, currency: "cash", provider: "google" });
+    const outcome = await buyOnPlay(
+      billing,
+      { productId, accountId: userMe.player.publicId },
+      false,
+    );
+    if (end !== null) endFromPurchaseOutcome(end, outcome);
+    return outcome;
+  } finally {
+    playPurchaseInFlight = false;
+    drainAfterPurchase();
+  }
+}
+
+/**
+ * Opens Play's dialog and settles what it returns. `retried` marks the second
+ * dialog an already_owned answer can open; it never opens a third.
+ */
+async function buyOnPlay(
+  billing: PlayBilling,
+  request: Parameters<PlayBilling["purchase"]>[0],
+  retried: boolean,
+): Promise<PurchaseOutcome> {
+  const purchase = await billing.purchase(request);
+  if (purchase.status === "cancelled") {
+    return { outcome: "cancelled", quiet: true };
+  }
+  if (purchase.status === "error") {
+    switch (purchase.code) {
+      // Play is already showing a purchase.
+      case "busy":
+        return { outcome: "cancelled", quiet: true };
+      // An earlier purchase of this product was never consumed, so the
+      // server has not credited it yet. Posting it is what credits it.
+      // With no product ids to tell them apart, only an answer every
+      // unconsumed purchase got is about this one.
+      //
+      // Or Play's cache is stale: it can still list a purchase the server
+      // has just consumed, and this error is what refreshes it. Nothing
+      // left unconsumed, or every one settled (the server consumes what it
+      // credits), means the product is free again, so Play's advice is to
+      // buy it again. Once: a second already_owned is not drained again.
+      // A list Play could not give says neither, so it is not bought again.
+      // The list is read afresh, after the error: a pass already running read
+      // it before Play refreshed its cache.
+      //
+      // But a purchase credited since the tap (by this drain, a pass already
+      // running, or a follow-up post for that pack) is the pack the player
+      // tapped for, paid for earlier and only now received: buying again
+      // would open a second payment screen for it. One credited before is still listed only
+      // because its consume failed, so the tap is a new purchase.
+      case "already_owned": {
+        if (retried) return error(translateText("store.play_rebuy_too_soon"));
+        const answers = await startPlayDrain(request.accountId);
+        if (answers === null) {
+          return {
+            outcome: "pending",
+            message: translateText("store.play_earlier_purchase_pending"),
+          };
+        }
+        const all = (...allowed: PlayDrainAnswer[]) =>
+          answers.length > 0 && answers.every((a) => allowed.includes(a));
+        if (all("wrong_account")) {
+          return error(translateText("store.play_wrong_account"));
+        }
+        if (all("wrong_account", "refused")) {
+          return error(translateText("store.play_purchase_refused"));
+        }
+        if (
+          (answers.length === 0 || all("credited", "settled")) &&
+          playCreditedDuringPurchase
+        ) {
+          return { outcome: "completed" };
+        }
+        if (answers.length === 0 || all("settled")) {
+          return buyOnPlay(billing, request, true);
+        }
+        return {
+          outcome: "pending",
+          message: translateText("store.play_earlier_purchase_pending"),
+        };
+      }
+      case "unavailable":
+        return error(translateText("store.play_unavailable"));
+      case "failed":
+        return error(translateText("store.purchase_failed"));
+    }
+  }
+
+  const finalized = await finalizeGooglePurchase(purchase.purchaseToken);
+  // Not awaited: the purchase answers now, and the follow-up runs on its own.
+  if (mayStillSettle(finalized)) {
+    void followUpPlayPurchase(purchase.purchaseToken, request.productId);
+  }
+  if (finalized.ok) {
+    return finalized.status === "settled"
+      ? { outcome: "completed" }
+      : {
+          outcome: "pending",
+          message: translateText("store.play_purchase_pending"),
+        };
+  }
+  switch (finalized.code) {
+    case "refused":
+      return error(
+        translateText(
+          finalized.reason === "wrong_account"
+            ? "store.play_wrong_account"
+            : "store.play_purchase_refused",
+        ),
+      );
+    case "failed":
+      return error(translateText("store.play_purchase_refused"));
+    // Nothing is lost: the purchase stays unconsumed and the next drain
+    // posts it again.
+    case "rate_limited":
+    case "unauthorized":
+    case "retry_later":
+      return {
+        outcome: "pending",
+        message: translateText("store.play_purchase_retry"),
+      };
+  }
+}
+
+/**
+ * How long to wait before each further post of a purchase's token, after its
+ * own post could not credit it yet. The server can credit it moments later
+ * (Google's notification, or its own retry) and consumes it then, so no drain
+ * ever sees it again: posting it again is how the client learns it settled.
+ * Only a few: finalize is rate limited per IP.
+ */
+const PLAY_FOLLOW_UP_DELAYS_MS = [3_000, 10_000, 30_000];
+
+/**
+ * An answer a later post of the same token may turn into "settled". Not
+ * `unauthorized`: that logged the player out, and signing in again drains.
+ */
+function mayStillSettle(finalized: FinalizeGooglePurchaseResult): boolean {
+  return finalized.ok
+    ? finalized.status === "pending"
+    : finalized.code === "retry_later" || finalized.code === "rate_limited";
+}
+
+/** Re-posts the token a few times; refreshes the account once it settles. */
+async function followUpPlayPurchase(
+  token: string,
+  productId: string,
+): Promise<void> {
+  for (const delay of PLAY_FOLLOW_UP_DELAYS_MS) {
+    await new Promise((resolve) => setTimeout(resolve, delay));
+    const finalized = await finalizeGooglePurchase(token);
+    if (finalized.ok && finalized.status === "settled") {
+      if (finalized.credited === true && productId === playPurchaseProductId) {
+        playCreditedDuringPurchase = true;
+      }
+      await refreshAccount();
+      return;
+    }
+    if (!mayStillSettle(finalized)) return;
+  }
+}
+
+/** Runs the drain asked for while the purchase ran, if one was. */
+function drainAfterPurchase(): void {
+  const queued = playDrainAfterPurchase;
+  playDrainAfterPurchase = null;
+  if (queued !== null) void drainPlayPurchases(queued);
+}
+
+/**
+ * Posts every purchase Play reports as not yet consumed, one at a time, as
+ * `account` (the player's public id): purchases the app closed before
+ * posting, ones the server could not credit yet, and pending ones that have
+ * since completed. Silent; refreshes the account if anything settled. Joins
+ * a pass already running for the same account rather than starting a second.
+ */
+export function drainPlayPurchases(account: string): Promise<void> {
+  if (playPurchaseInFlight) {
+    playDrainAfterPurchase = account;
+    return Promise.resolve();
+  }
+  return joinPlayDrain(account).then(() => undefined);
+}
+
+function joinPlayDrain(account: string): Promise<PlayDrainAnswer[] | null> {
+  if (playDrain?.account === account) return playDrain.result;
+  // The server checks each purchase against the account posting it, so a
+  // pass for another account cannot answer for this one.
+  return startPlayDrain(account);
+}
+
+/** A new pass, run once the running one (if any) ends: one at a time. */
+function startPlayDrain(account: string): Promise<PlayDrainAnswer[] | null> {
+  const previous = playDrain?.result ?? Promise.resolve();
+  const pass: PlayDrainPass = {
+    account,
+    result: previous.then(runPlayDrain, runPlayDrain).finally(() => {
+      if (playDrain === pass) playDrain = null;
+    }),
+  };
+  playDrain = pass;
+  return pass.result;
+}
+
+async function runPlayDrain(): Promise<PlayDrainAnswer[] | null> {
+  const answers: PlayDrainAnswer[] = [];
+  const billing = desktopPlayBilling();
+  if (billing === null) return null;
+  const unconsumed = await billing.unconsumed();
+  if (unconsumed.status !== "ok") return null;
+  for (const token of unconsumed.purchaseTokens) {
+    const finalized = await finalizeGooglePurchase(token);
+    if (finalized.ok) {
+      const credited =
+        finalized.status === "settled" && finalized.credited === true;
+      // As it arrives: a credit from before the tap is not this purchase's.
+      if (credited) playCreditedDuringPurchase = true;
+      answers.push(credited ? "credited" : finalized.status);
+      continue;
+    }
+    if (finalized.code === "refused") {
+      answers.push(
+        finalized.reason === "wrong_account" ? "wrong_account" : "refused",
+      );
+      continue;
+    }
+    answers.push(finalized.code === "failed" ? "refused" : "pending");
+    // Every further post would meet the same answer.
+    if (
+      finalized.code === "rate_limited" ||
+      finalized.code === "unauthorized"
+    ) {
+      break;
+    }
+  }
+  if (answers.includes("settled") || answers.includes("credited")) {
+    await refreshAccount();
+  }
+  return answers;
+}
+
+/**
+ * On the Play rail, drains once an account is known (at launch, and again
+ * after signing in as someone else) and whenever the app comes back to the
+ * foreground. Main calls this once.
+ */
+export function watchPlayPurchases(): void {
+  if (paymentsProvider() !== "google") return;
+  let drainedFor: string | null = null;
+  document.addEventListener("userMeResponse", (event) => {
+    const userMe = (event as CustomEvent<UserMeResponse | false>).detail;
+    const publicId = userMe === false ? null : userMe.player.publicId;
+    // A same-account refresh (one the drain itself causes) is not a reason
+    // to drain again.
+    if (publicId === drainedFor) return;
+    drainedFor = publicId;
+    if (publicId !== null) void drainPlayPurchases(publicId);
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && drainedFor !== null) {
+      void drainPlayPurchases(drainedFor);
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -532,7 +1113,9 @@ export async function createInlinePaymentIntent(
     handoffs: ["redirect", "client_secret"],
     ...request,
   } as PaymentsCheckoutRequest);
-  if (!result.ok) return { kind: "error", error: checkoutError(result) };
+  if (!result.ok) {
+    return { kind: "error", error: checkoutError(result, request) };
+  }
 
   const { handoff, redirectUrl, clientSecret } = result.data;
   if (handoff === "client_secret") {
@@ -567,12 +1150,16 @@ export function purchaseOutcomeMessage(
   switch (outcome.outcome) {
     case "redirecting":
       return null;
+    case "browser_approval":
+      return translateText("store.steam_browser_approval");
     case "completed":
       return translateText(successMessageKey);
     case "cancelled":
-      return translateText("store.steam_overlay_cancelled");
+      return outcome.quiet
+        ? null
+        : translateText("store.steam_overlay_cancelled");
     case "pending":
-      return translateText("store.purchase_pending");
+      return outcome.message ?? translateText("store.purchase_pending");
     case "error":
       return outcome.message;
   }
